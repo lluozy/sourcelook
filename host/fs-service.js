@@ -43,6 +43,7 @@ require('../renderer-lib/lang/rust.js');
 require('../renderer-lib/lang/go.js');
 require('../renderer-lib/lang/python.js');
 require('../renderer-lib/lang/javascript.js');
+require('../renderer-lib/lang/typescript.js');
 require('../renderer-lib/lang/java.js');
 const LANG = globalThis.Lang || {};
 const SYMS = (LANG.defaultTable() || {}).symbols || {};

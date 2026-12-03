@@ -34,6 +34,7 @@ require('../renderer-lib/lang/rust.js');
 require('../renderer-lib/lang/go.js');
 require('../renderer-lib/lang/python.js');
 require('../renderer-lib/lang/javascript.js');
+require('../renderer-lib/lang/typescript.js');
 require('../renderer-lib/lang/java.js');
 const LANG = globalThis.Lang;
 
@@ -42,7 +43,7 @@ const LANG = globalThis.Lang;
 /* 解析器「内容版本」。**只要字段/成员/符号的提取逻辑有变化就改这里**：
    索引里会记下建它时用的版本，加载时不一致就标记过期（提示重建），
    避免"解析器修好了、磁盘上还是旧索引"这种静默错答（2026-11-15 位域成员问题）。 */
-const PARSER_REV = '2026-11-17-07';
+const PARSER_REV = '2026-12-03-01';
 
 let SYN = {};
 /* 词法块（lexical）：语言自己的"内容长相"判据（如汇编伪指令行数）住在表里。 */
@@ -1398,10 +1399,46 @@ function declNameNodesOf(node) {
     }
     if (out.length) return out;
   }
+  /* 名字是解构模式（`const { a, b: c } = obj` / `function f({ x })`）时，
+     展开成模式里的叶子名字节点 —— 整段 `{ a, b: c }` 不是符号，会变成
+     一个永远点不到的定义（TypeScript 是第一种需要它的语言）。哪些节点算
+     模式、叶子叫什么，都在表里（`syntax.namePatterns`）。 */
+  const expandPattern = (holder) => {
+    const spec = SYN.namePatterns;
+    if (!spec || !holder || (spec.types || []).indexOf(holder.type) < 0) return null;
+    const want = new Set(spec.names || []);
+    const skipFields = spec.skipFields || [];
+    const out = [];
+    const dig = (q) => {
+      if (!q) return;
+      if (want.has(q.type)) { push(out, q); return; }
+      /* 默认值的右侧不是绑定（`const { a = b } = o` 只声明 a，b 是使用）。 */
+      const skip = [];
+      for (const f of skipFields) {
+        const s = field(q, f);
+        if (s) skip.push(s);
+      }
+      for (let i = 0; i < q.childCount; i++) {
+        const c = q.child(i);
+        if (skip.some((s) => sameNode(s, c))) continue;
+        dig(c);
+      }
+    };
+    dig(holder);
+    return out;
+  };
+
   const n = field(node, NN.name);
-  if (n) return [{ node: n }];
+  if (n) {
+    const expanded = expandPattern(n);
+    return expanded && expanded.length ? expanded : [{ node: n }];
+  }
   const pat = field(node, NN.pattern);
-  if (pat) return [{ node: pat, pattern: true }];
+  if (pat) {
+    const expanded = expandPattern(pat);
+    if (expanded && expanded.length) return expanded;
+    return [{ node: pat, pattern: true }];
+  }
   return [];
 }
 
@@ -1483,14 +1520,23 @@ function pointerStars(node) {
  * The stars live inside the declarator, so they are counted there.
  */
 function typeTextOf(node, src) {
+  /* 声明自己的名字永远不是它的类型：`type Id = ...` 的名字也是 type_identifier，
+     不排除的话别名/别处的类型会被记成它自己（Go `type Foo int` 同理）。 */
+  const nameNode = field(node, NN.name);
+  const firstChildType = (key) => {
+    for (const c of childrenOfType(node, NN[key])) {
+      if (!(nameNode && sameNode(c, nameNode))) return c;
+    }
+    return null;
+  };
   const t = field(node, NN.type)
     || (NN.returnType ? field(node, NN.returnType) : null)
-    || childrenOfType(node, NN.primitiveType)[0]
-    || childrenOfType(node, NN.typeIdentifier)[0]
-    || childrenOfType(node, NN.sizedTypeSpecifier)[0]
-    || childrenOfType(node, NN.structSpecifier)[0]
-    || childrenOfType(node, NN.unionSpecifier)[0]
-    || childrenOfType(node, NN.enumSpecifier)[0];
+    || firstChildType('primitiveType')
+    || firstChildType('typeIdentifier')
+    || firstChildType('sizedTypeSpecifier')
+    || firstChildType('structSpecifier')
+    || firstChildType('unionSpecifier')
+    || firstChildType('enumSpecifier');
 
   let base = t ? textOf(t, src) : '';
 
@@ -2344,7 +2390,12 @@ function extract(text, relPath) {
            is a macro invocation over a block. Skipping the record also keeps
            the block's locals under the ENCLOSING function instead of under a
            function named after the loop variable (2026-10-15). */
-        if (name && (hasParameterList(d) || field(node, NN.parameters))) {
+        /* 与默认分支同一条限制：有的「函数形状」只有在特定父节点下才是真声明
+           （TypeScript 的 `method_signature` 在内联对象类型 `{ run(): void }`
+           里属于一个没有名字的类型，不能挂到外层函数身上）。 */
+        const onlyInFn = SYN.declOnlyIn && SYN.declOnlyIn[node.type];
+        const fnAllowed = !onlyInFn || (node.parent && onlyInFn.indexOf(node.parent.type) >= 0);
+        if (name && fnAllowed && (hasParameterList(d) || field(node, NN.parameters))) {
           const params = paramsOf(d || field(node, NN.parameters), src);
           /* Go 的接收者（`func (p *Packet) Encode()`）也是方法作用域里的变量，
              但它不属于调用签名，只作为参数符号登记。 */
@@ -2614,7 +2665,13 @@ function extract(text, relPath) {
            `syntax.declKinds`)，引擎不为每种语言写一个 case。kind 也可以由内部
            类型节点决定（`syntax.kindFromChild`：Go 的 `type Foo struct`）。 */
         const kind = declKindOf(node);
-        if (kind && DECL_NODES.has(node.type)) {
+        /* 有的符号只在特定父节点下才算声明（TypeScript 的 `property_signature`
+           只有直接挂在 `interface_body` 下才是接口成员；内联对象类型
+           `{ tool: string }` 里的同名节点属于一个没有名字的类型，不能挂到
+           外面那个函数/类身上）。 */
+        const onlyIn = SYN.declOnlyIn && SYN.declOnlyIn[node.type];
+        const allowed = !onlyIn || (node.parent && onlyIn.indexOf(node.parent.type) >= 0);
+        if (kind && allowed && DECL_NODES.has(node.type)) {
           let names = declNamesOf(node, src);
           /* Go 的嵌入字段没有名字（`struct { io.Reader }`）：名字取类型的最后
              一段（表里用 declNamesFromType 声明哪些节点适用，2026-10-23）。 */
@@ -2629,10 +2686,12 @@ function extract(text, relPath) {
             for (const it of names) {
               const rec = {
                 name: it.name, kind, line: it.node.startPosition.row + 1, config: cfg,
-                /* 只有变量/别名/函数才有"类型"：宏体、trait 自己的名字都不能算类型。
-                   函数的返回类型也走这里（Go 接口方法 `Encode() []byte`）。 */
+                /* 只有变量/别名/函数/成员才有"类型"：宏体、trait 自己的名字都不能算类型。
+                   函数的返回类型也走这里（Go 接口方法 `Encode() []byte`）。
+                   成员也带上类型（TypeScript 的接口属性 / 类字段）：查询侧靠它
+                   继续解析 `obj.field.member` 的下一层。 */
                 type: (kind === KINDS.variable || kind === KINDS.typedef
-                  || kind === KINDS.function)
+                  || kind === KINDS.function || kind === KINDS.member)
                   ? typeTextOf(node, src) : '',
                 params: params.slice()
               };

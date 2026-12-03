@@ -170,13 +170,14 @@
     };
 
     /* 文本偏移处的词法区域：0=代码 1=注释 2=字符串。逐字符扫描，C 规则。 */
-    const LANG_BY_EXT = { py: 'python', pyw: 'python', pyi: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', ts: 'javascript', tsx: 'javascript', java: 'java', go: 'go', rs: 'rust', c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp', cc: 'cpp', hh: 'cpp', cxx: 'cpp' };
+    const LANG_BY_EXT = { py: 'python', pyw: 'python', pyi: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', ts: 'typescript', mts: 'typescript', cts: 'typescript', tsx: 'typescript', java: 'java', go: 'go', rs: 'rust', c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp', cc: 'cpp', hh: 'cpp', cxx: 'cpp' };
     const LANG_KEYWORDS = {
       python: new Set(['def', 'class', 'return', 'if', 'elif', 'else', 'for', 'while', 'in', 'is', 'not', 'and', 'or', 'import', 'from', 'as', 'try', 'except', 'finally', 'with', 'lambda', 'yield', 'async', 'await', 'pass', 'break', 'continue', 'raise', 'global', 'nonlocal', 'del']),
       javascript: new Set(['function', 'class', 'const', 'let', 'var', 'return', 'if', 'else', 'for', 'while', 'switch', 'case', 'break', 'continue', 'new', 'this', 'import', 'export', 'from', 'async', 'await', 'try', 'catch', 'finally', 'throw', 'typeof', 'instanceof', 'in', 'of']),
+      typescript: new Set(['function', 'class', 'interface', 'type', 'enum', 'namespace', 'declare', 'const', 'let', 'var', 'return', 'if', 'else', 'for', 'while', 'switch', 'case', 'break', 'continue', 'new', 'this', 'import', 'export', 'from', 'async', 'await', 'try', 'catch', 'finally', 'throw', 'typeof', 'instanceof', 'in', 'of', 'extends', 'implements', 'abstract', 'public', 'private', 'protected', 'readonly', 'static', 'as', 'satisfies', 'keyof', 'infer', 'is', 'never', 'unknown', 'any']),
       java: new Set(['class', 'interface', 'enum', 'record', 'public', 'private', 'protected', 'static', 'final', 'void', 'int', 'long', 'double', 'float', 'boolean', 'char', 'new', 'return', 'if', 'else', 'for', 'while', 'switch', 'case', 'break', 'continue', 'try', 'catch', 'finally', 'throw', 'import', 'package', 'extends', 'implements'])
     };
-    const LANG_LABEL = { python: 'Python', javascript: 'JavaScript', java: 'Java', go: 'Go', rust: 'Rust' };
+    const LANG_LABEL = { python: 'Python', javascript: 'JavaScript', typescript: 'TypeScript', java: 'Java', go: 'Go', rust: 'Rust' };
     function languageOfPath(rel) {
       const base = String(rel || '').split('/').pop() || '';
       const ext = (/\\.([A-Za-z0-9]+)$/.exec(base) || [])[1];

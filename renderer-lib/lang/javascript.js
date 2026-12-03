@@ -84,6 +84,13 @@ L.register('javascript', {
     declContext: ['function_declaration', 'function_expression', 'method_definition', 'class_declaration', 'variable_declarator'],
     useContext: ['call_expression', 'statement_block', 'expression_statement', 'return_statement', 'arguments'],
     patterns: { declaratorish: 'identifier$|property_identifier$' },
+    /* 解构声明的名字在模式里：`const { a, b: c } = obj` 声明 a / c，
+       整段 `{ a, b: c }` 不是符号名。 */
+    namePatterns: {
+      types: ['object_pattern', 'array_pattern'],
+      names: ['identifier', 'shorthand_property_identifier_pattern'],
+      skipFields: ['right']
+    },
     declParent: true,
     grammar: 'tree-sitter-javascript.wasm',
     roles: { read: 'read', write: 'write', call: 'call', address: 'address', type: 'type', field: 'field' },

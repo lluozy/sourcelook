@@ -137,9 +137,11 @@ Restart DSH after a build (the host caches the plugin bundle revision).
 
 ## Known limitations
 
-- Symbol index covers **C / C++ / Rust / Go / Java / JavaScript / Python**;
-  TypeScript currently falls back to approximate symbols (its grammar node shapes are
-  not adapted yet — we would rather show nothing than a wrong symbol).
+- Symbol index covers **C / C++ / Rust / Go / Java / JavaScript / TypeScript (.ts/.tsx) / Python**;
+  other languages get syntax highlighting or approximate symbols only.
+- **TypeScript indexes named declarations only**: inline object types
+  (`type Props = { title: string }`) produce no member symbols, and member access
+  (`obj.method`) produces no reference edges.
 - Semantic colouring paints declaration lines only — no scope resolver, so uses are left
   alone; the decoration is dropped while the buffer has unsaved edits.
 - One project root at a time; switching projects means re-selecting the directory.

@@ -127,9 +127,10 @@ node scripts/smoke-index.cjs  # 索引 / 大纲 / 定义 / 引用
 
 ## 已知限制
 
-- **符号索引覆盖 C / C++ / Rust / Go / Java / JavaScript / Python**；
-  TypeScript 暂走"近似符号"（TS grammar 的节点形状还没适配，宁可不标也不标错），
-  其它语言只有语法高亮。
+- **符号索引覆盖 C / C++ / Rust / Go / Java / JavaScript / TypeScript（.ts/.tsx）/ Python**；
+  其它语言只有语法高亮或近似符号。
+- **TypeScript 只索引具名声明**：内联对象类型（`type Props = { title: string }`）
+  不建成员符号，成员访问（`obj.method`）不建引用边。
 - **语义着色只管声明行**：没做作用域解析，所以使用处不上色；缓冲区有未保存修改时
   直接清空样式，避免错位。
 - **一次只服务一个工程根**：换工程需要重新选择目录并建索引（缓存留在磁盘）。
