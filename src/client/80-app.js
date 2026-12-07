@@ -505,10 +505,18 @@
       const [results, setResults] = useState(null);
       const [resultsPreview, setResultsPreview] = useState(null);
       const [editorMenu, setEditorMenu] = useState(null);
+      const [aiAsk, setAiAsk] = useState(null);
+      const [gotoLine, setGotoLine] = useState(null);
+      const gotoLineRef = useRef(null);
+
+
       const [fontSize, setFontSizeState] = useState(readFontSize);
       const [highlight, setHighlight] = useState(null);
       const [floatBar, setFloatBar] = useState(null);
       const [macroPop, setMacroPop] = useState(null);
+      const [gitWin, setGitWin] = useState(null);
+      const gitSeqRef = useRef(0);
+      const gitAtRef = useRef(null);
       const [macroReady, setMacroReady] = useState(false);
       const [flash, setFlash] = useState(null);
       const [hint, setHint] = useState(null);
@@ -1009,20 +1017,20 @@
         }
       }, []);
 
-      const openDirBrowser = useCallback((start) => {
+      const openDirBrowser = useCallback(() => {
         setProjectMenuOpen(false);
         setProjectOpen(true);
         setProjectError(null);
-        setProjectPath(start || rootInfo?.root || '');
-        void loadDir(start || rootInfo?.root || '');
-      }, [loadDir, rootInfo?.root]);
+        setProjectPath('');
+        void loadDir('');
+      }, [loadDir]);
 
       const pickLocalProject = useCallback(async () => {
         setProjectMenuOpen(false);
         /* 统一使用插件自己的目录浏览器：Windows/Linux 样式一致，也不依赖
            Host 能否启动系统对话框。 */
-        openDirBrowser(rootInfo?.root);
-      }, [openDirBrowser, rootInfo?.root]);
+        openDirBrowser();
+      }, [openDirBrowser]);
 
       const openProjectMenu = useCallback(() => {
         setPathOpen(false);
@@ -1918,6 +1926,10 @@
             const word = adapter.getWordAtCursor();
             if (word) void findReferencesRef.current?.(word);
           });
+          adapter.registerShortcut('Alt+G', () => {
+            const pos = adapter.raw?.getPosition?.();
+            void gitAtRef.current?.(pos?.lineNumber || 1);
+          });
           adapter.onChange(() => changeHandlerRef.current?.());
           adapter.onSingleClick(({ word, position }) => {
             if (word) {
@@ -2092,6 +2104,13 @@
         if (pendingReveal && pendingReveal.path === activePath) {
           pendingRevealRef.current = null;
           try { adapter.revealLine(pendingReveal.line, true); } catch { /* ignore */ }
+          try {
+            if (pendingReveal.flash === true) {
+              adapter.flashJump?.(pendingReveal.line, pendingReveal.column || 0, pendingReveal.word || '');
+            } else {
+              adapter.clearJumpFlash?.();
+            }
+          } catch { /* decorative only */ }
         }
         const pendingScroll = pendingScrollRef.current;
         if (pendingScroll && pendingScroll.path === activePath) {
@@ -2274,25 +2293,180 @@
         }, sessionRef.current).catch(() => { /* old host or remote project */ });
       }, [activePath]);
 
-      const openFileAt = useCallback(async (rel, line) => {
+      const openFileAt = useCallback(async (rel, line, options) => {
         if (typeof rel !== 'string' || rel === '') return;
+        const opts = options && typeof options === 'object' ? options : {};
+        const column = Number(opts.column) > 0 ? Math.round(Number(opts.column)) : 0;
+        const word = typeof opts.word === 'string' ? opts.word.trim() : '';
+        /* 临时亮的条件：明确要求亮（结果窗/符号列表跳转），或者**主窗口换了文件**。
+           换文件时即使没有关键字，当前行也要先亮一下；关键字有就一起标出来。 */
+        const flash = opts.flash === true || rel !== activeRef.current;
         rememberCurrentHistory();
         const remembered = Number(caretMapRef.current?.[rel]?.line);
         const wanted = Number(line) > 0 ? Number(line) : (Number.isFinite(remembered) && remembered > 0 ? remembered : 1);
         const targetLine = Math.round(wanted);
-        caretMapRef.current = { ...caretMapRef.current, [rel]: { line: targetLine, column: 1 } };
+        caretMapRef.current = {
+          ...caretMapRef.current,
+          [rel]: { line: targetLine, column: column > 0 ? column : 1 },
+        };
         recordHistory(rel, targetLine);
-        pendingRevealRef.current = { path: rel, line: targetLine };
+        pendingRevealRef.current = { path: rel, line: targetLine, column, word, flash };
         setSymbolOpen(false);
         if (activeRef.current === rel) {
           pendingRevealRef.current = null;
           revealLine(targetLine);
+          try {
+            if (flash) adapterRef.current?.flashJump?.(targetLine, column, word);
+            else adapterRef.current?.clearJumpFlash?.();
+          } catch { /* decorative only */ }
           return;
         }
         await openFile(rel);
       }, [openFile, revealLine, recordHistory, rememberCurrentHistory, liveEditorLine]);
 
       openFileAtRef.current = openFileAt;
+
+      /* ---- Git history panel (right-click / Alt+G) --------------------------
+       * patch = whole commit (unified, all files)
+       * compare = per-file side-by-side (parent → commit), loaded on demand */
+      const loadGitFile = useCallback(async (rel, sha, file, line, hl) => {
+        if (!file) return;
+        const seq = gitSeqRef.current;
+        setGitWin((previous) => (previous === null ? previous : {
+          ...previous,
+          fileDiffs: { ...(previous.fileDiffs || {}), [file]: { loading: true, hunks: [] } },
+        }));
+        try {
+          const query = `/git/diff?path=${encodeURIComponent(rel)}&line=${line || 1}`
+            + `&mode=file&sha=${encodeURIComponent(sha || '')}&file=${encodeURIComponent(file)}`
+            + `&hl=${Number(hl) || 0}`;
+          const result = await api(query, undefined, sessionRef.current);
+          if (seq !== gitSeqRef.current) return;
+          setGitWin((previous) => (previous === null ? previous : {
+            ...previous,
+            fileDiffs: {
+              ...(previous.fileDiffs || {}),
+              [file]: {
+                loading: false,
+                hunks: result && result.ok === true && Array.isArray(result.hunks) ? result.hunks : [],
+                error: result && result.ok === true ? null : (result?.reason || 'error'),
+              },
+            },
+          }));
+        } catch {
+          if (seq !== gitSeqRef.current) return;
+          setGitWin((previous) => (previous === null ? previous : {
+            ...previous,
+            fileDiffs: {
+              ...(previous.fileDiffs || {}),
+              [file]: { loading: false, hunks: [], error: 'error' },
+            },
+          }));
+        }
+      }, []);
+
+      const loadGitPatch = useCallback(async (rel, sha, info, line) => {
+        const seq = gitSeqRef.current;
+        try {
+          const patch = await api(
+            `/git/diff?path=${encodeURIComponent(rel)}&sha=${encodeURIComponent(sha || '')}&mode=patch`,
+            undefined, sessionRef.current,
+          );
+          if (seq !== gitSeqRef.current) return;
+          setGitWin((previous) => (previous === null ? previous : {
+            ...previous,
+            patchLoading: false,
+            patch: patch && patch.ok === true ? patch : null,
+          }));
+          if (!info && patch && patch.ok === true && Array.isArray(patch.files) && patch.files.length > 0) {
+            void loadGitFile(rel, patch.sha, patch.files[0].path, line || 1, 0);
+          }
+        } catch {
+          if (seq !== gitSeqRef.current) return;
+          setGitWin((previous) => (previous === null ? previous : { ...previous, patchLoading: false, patch: null }));
+        }
+      }, []);
+
+      const loadGitExtras = useCallback(async (rel, sha, line) => {
+        const seq = gitSeqRef.current;
+        try {
+          const res = await api(
+            `/git/extras?path=${encodeURIComponent(rel)}&sha=${encodeURIComponent(sha || '')}&line=${line || 1}`,
+            undefined, sessionRef.current,
+          );
+          if (seq !== gitSeqRef.current) return;
+          setGitWin((previous) => (previous === null ? previous : {
+            ...previous,
+            extras: res && res.ok === true ? res : null,
+          }));
+        } catch { /* footer extras are optional */ }
+      }, []);
+
+      const openGitAt = useCallback(async (line, force) => {
+        const rel = activeRef.current;
+        if (typeof rel !== 'string' || rel === '') {
+          flashHint('先打开一个文件');
+          return;
+        }
+        const at = Math.max(1, Math.round(Number(line) || 1));
+        const seq = ++gitSeqRef.current;
+        setGitWin({ path: rel, line: at, loading: true });
+        try {
+          const info = await api(`/git/line?path=${encodeURIComponent(rel)}&line=${at}${force === true ? '&refresh=1' : ''}`, undefined, sessionRef.current);
+          if (seq !== gitSeqRef.current) return;
+          if (!info || info.ok !== true) {
+            setGitWin({
+              path: rel,
+              line: at,
+              error: info?.reason || 'error',
+              install: info?.install || null,
+            });
+            return;
+          }
+          const sha = info.blame?.sha || '';
+          setGitWin({
+            path: rel,
+            line: at,
+            info,
+            mode: 'patch',
+            viewSha: '',
+            patchLoading: true,
+            patch: null,
+            filesLoading: true,
+            files: [],
+            selectedFile: info.blame?.origFile || rel,
+            showAllFiles: false,
+            patchOpen: {},
+            compare: null,
+            compareLoading: false,
+            fileDiffs: {},
+            extras: null,
+          });
+          const target = info.blame?.origFile || rel;
+          void loadGitPatch(rel, sha, info, at);
+          void loadGitFile(rel, sha, target, at, info.blame?.origLine || 0);
+          void loadGitExtras(rel, sha, at);
+        } catch {
+          if (seq !== gitSeqRef.current) return;
+          setGitWin({ path: rel, line: at, error: 'error' });
+        }
+      }, [flashHint, loadGitExtras, loadGitFile, loadGitPatch]);
+
+      gitAtRef.current = openGitAt;
+
+      /* 用户在任何地方点一下、按一下键，都结束"跳转落点"的临时高亮。 */
+      useEffect(() => {
+        const clear = () => {
+          try { adapterRef.current?.clearJumpFlash?.(); } catch { /* decorative only */ }
+          try { adapterRef.current?.clearInsertedFlash?.(); } catch { /* decorative only */ }
+        };
+        document.addEventListener('pointerdown', clear, true);
+        document.addEventListener('keydown', clear, true);
+        return () => {
+          document.removeEventListener('pointerdown', clear, true);
+          document.removeEventListener('keydown', clear, true);
+        };
+      }, []);
 
       /* 传给左右面板的回调保持稳定，React.memo 才能在光标/无关状态变化时跳过
          整个符号列表的重渲染。 */
@@ -2304,7 +2478,7 @@
           revealLine(symbol.line);
           return;
         }
-        await openFileAt(symbol.file || activePath, symbol.line);
+        await openFileAt(symbol.file || activePath, symbol.line, { word: symbol.name, flash: true });
         if (typeof symbol.name === 'string' && symbol.name !== '') {
           setTopFind(symbol.name);
           void showContextRef.current?.(symbol.name);
@@ -2313,8 +2487,8 @@
       const toggleGlobalPane = useCallback(() => {
         setGlobalCollapsed((value) => !value);
       }, []);
-      const openGlobalItem = useCallback((file, line) => {
-        void openFileAtRef.current?.(file, line);
+      const openGlobalItem = useCallback((file, line, word) => {
+        void openFileAtRef.current?.(file, line, { word, flash: true });
       }, []);
       const previewGlobalItem = useCallback((item) => {
         if (item?.name) {
@@ -2333,7 +2507,7 @@
         setHistoryVersion((value) => value + 1);
         const target = historyRef.current[historyIndexRef.current];
         try {
-          if (target) await openFileAt(target.path, target.line);
+          if (target) await openFileAt(target.path, target.line, { flash: true });
         } finally {
           restoringHistoryRef.current = false;
         }
@@ -2348,7 +2522,7 @@
         setHistoryVersion((value) => value + 1);
         const target = historyRef.current[historyIndexRef.current];
         try {
-          if (target) await openFileAt(target.path, target.line);
+          if (target) await openFileAt(target.path, target.line, { flash: true });
         } finally {
           restoringHistoryRef.current = false;
         }
@@ -3137,6 +3311,7 @@
           /* 函数原型形参：原型不定义形参,实现在函数体里 —— 能给就跳到函数定义。 */
           if (defData?.status === 'protoParam') {
             const items = Array.isArray(defData.items) ? defData.items : [];
+            const impl = items.find((item) => item && item.kind === 'function') || items[0] || null;
             const payload = {
               title: `${word} · 函数原型形参`,
               word,
@@ -3144,29 +3319,18 @@
               items,
               refs: [],
               note: defData.note || '原型里的形参,定义在函数实现里',
-              preview: items[0] ? { file: items[0].file, line: items[0].line } : { file: active, line },
+              preview: impl ? { file: impl.file, line: impl.line } : { file: active, line },
             };
             showResults(payload);
             remember(payload, payload.preview);
             return;
           }
           const definitions = Array.isArray(defData?.definitions) ? defData.definitions : [];
-          const localKinds = new Set(['variable', 'parameter', 'member', 'field', 'enum_member']);
-          const localDef = definitions.find((item) => item && (item.scope === 'local'
-            || (!item.scope && item.file === active
-              && localKinds.has(String(item.kind || '').toLowerCase()))));
-          const fileScoped = !localDef && definitions.some((item) => item && item.scope === 'file');
-          const clickedKind = String(localDef?.kind || definitions[0]?.kind || '').toLowerCase();
-          const memberDef = definitions.find((item) => item && item.parent
-            && (String(item.kind || '').toLowerCase() === 'member'
-              || String(item.kind || '').toLowerCase() === 'enum_member'));
-          let refQuery = `/references?name=${encodeURIComponent(word)}&path=${encodeURIComponent(active)}&limit=400&kind=${encodeURIComponent(clickedKind)}${memberDef ? `&parent=${encodeURIComponent(memberDef.parent)}` : ''}`;
-          if (localDef) {
-            refQuery += `&fileOnly=1&localText=1&line=${line}`
-              + (localDef.parent ? `&fn=${encodeURIComponent(localDef.parent)}` : '');
-          } else if (fileScoped) {
-            refQuery += `&fileOnly=1&localText=1&line=${line}`;
-          }
+          /* 上下文窗的引用卡 = **本文件里这个词的每次出现**（grep 口径），不再按
+             索引的引用语义筛 kind，也不跨文件：用户要查全部引用会走 Shift+F12 /
+             结果窗（用户 2026-12-03）。全局符号也走文本扫描，所以注释/字符串里
+             的同名同样列出，和"在本文件里搜这个词"一致。 */
+          const refQuery = `/references?name=${encodeURIComponent(word)}&path=${encodeURIComponent(active)}&limit=400&fileOnly=1&localText=1`;
           const refData = await api(refQuery, undefined, sessionRef.current).catch(() => null);
           if (stale()) return;
           const references = Array.isArray(refData?.references) ? refData.references : [];
@@ -3289,7 +3453,7 @@
 
       /* AI 面板已下线：所有 AI 动作统一改成“把提示词发给当前 DSH 会话”，由 DSH
          小窗（C 模式）回答。插件不再自己弹框、不再存 API Key，也不再调本地模型。 */
-      const promptToDsh = useCallback(async (text) => {
+      const promptToDsh = useCallback(async (text, options) => {
         const payload = String(text ?? '').trim();
         if (payload === '') {
           flashHint('没有可发送的内容');
@@ -3313,8 +3477,10 @@
               throw new Error(result.error?.message ?? 'prompt rejected');
             }
           });
-          setMode('C');
-          setNotice({ kind: 'success', text: '已发送到 DSH，回答在右侧 DSH 面板里。' });
+          if (!options || options.silent !== true) {
+            setMode('C');
+            setNotice({ kind: 'success', text: '已发送到 DSH，回答在右侧 DSH 面板里。' });
+          }
           return true;
         } catch (error) {
           setNotice({ kind: 'error', text: `发送到 DSH 失败：${errorText(error, tRef.current)}` });
@@ -3322,16 +3488,17 @@
         }
       }, [ctx, sessionId, flashHint]);
 
-      const openAi = useCallback((kind, word) => {
+      const openAi = useCallback((kind, word, question, lineOverride) => {
         const adapter = adapterRef.current;
         const model = adapter?.raw.getModel();
-        const line = cursor.line;
+        const line = Number(lineOverride) || cursor.line;
         const selected = adapter?.getSelection?.()?.text ?? '';
         const lineText = model?.getLineContent(line) ?? '';
         const code = selected !== '' ? selected : lineText;
         const where = `${activeRef.current}:${line}`;
         const head = word ? `符号 \`${word}\`。` : '';
-        const ask = kind === 'risk'
+        const custom = typeof question === 'string' ? question.trim() : '';
+        const ask = custom !== '' ? custom : kind === 'risk'
           ? '请指出这段代码真正的风险点：边界条件、错误处理、并发/竞态、资源释放、整数溢出、越界；按严重程度排序，只讲有问题的地方。'
           : kind === 'bugs'
             ? '请以找 bug 为目标审阅这段代码：空指针、越界、整数溢出/截断、未初始化、资源泄漏、错误路径、并发竞态；每条给位置、原因和改法。'
@@ -3538,13 +3705,22 @@
           }
         }
         return `你在帮我写代码。文件：${rel}，插入位置：第 ${line} 行之后${fn ? `（函数 ${fn.name} 内）` : ''}。
-只输出要插入的代码：不要 markdown 围栏，不要解释，不要重复我给出的代码；缩进与周围一致，注释风格与文件一致。
+
+重要约束：不要调用任何文件编辑/写入工具，不要修改、保存或创建任何文件，也不要执行命令。你只负责给出代码，由编辑器插件负责插入。
+输出格式：只输出一个围栏代码块，代码块里只包含要插入的代码；不要解释、不要复述输入。缩进与周围一致，注释风格与文件一致。
 附近符号：${nearby || '（无）'}
 插入点这一行：${anchor}
 之后最多 8 行：
 ${following.join('\n')}
 我的要求：${requestText}`;
       }, []);
+
+      const extractInsertCode = (text) => {
+        let value = String(text || '').trim();
+        const fence = /```[^\n]*\n([\s\S]*?)```/m.exec(value);
+        if (fence) value = fence[1].trim();
+        return value;
+      };
 
       const openAiEditAt = useCallback((position) => {
         const adapter = adapterRef.current;
@@ -3557,6 +3733,11 @@ ${following.join('\n')}
           flashHint('请在行尾空白处双击（想插到行中间，先自己回车）');
           return;
         }
+        /* 双击行尾会选中尾部空白/换行，留下灰色高亮：收起成光标。 */
+        try {
+          const endColumn = lineText.length + 1;
+          adapter.setSelection({ start: { line, column: endColumn }, end: { line, column: endColumn } });
+        } catch { /* selection is cosmetic */ }
         closeAiEdit();
         const make = (tag, className, text) => {
           const element = document.createElement(tag);
@@ -3564,13 +3745,13 @@ ${following.join('\n')}
           if (text !== undefined) element.textContent = text;
           return element;
         };
-        const node = make('div', 'sl-ai-zone');
+        const node = make('div', 'sl-ai-zone sl-ai-float sl-ai-inline');
 
         const inline = make('div', 'sl-ai-zone-inline');
-        inline.append(make('span', 'sl-ai-zone-tag', `第 ${line} 行 · AI`));
-        const request = make('input', 'sl-ai-zone-input');
-        request.type = 'text';
-        request.placeholder = '描述需求，回车发送到 DSH · Esc 取消';
+        inline.append(make('span', 'sl-ai-zone-tag', `插入到第 ${line + 1} 行 · AI`));
+        const request = make('textarea', 'sl-ai-zone-input');
+        request.rows = 1;
+        request.placeholder = '想问什么？Ctrl+Enter 发送 · Esc 取消';
         request.spellcheck = false;
         const generate = make('button', 'sl-btn primary', '生成');
         generate.type = 'button';
@@ -3591,9 +3772,60 @@ ${following.join('\n')}
         insertRow.append(insert, regenerate);
         const note = make('div', 'sl-ai-zone-note', 'Esc 撤销 · 插入前不会改动文档');
         note.style.display = 'none';
-        node.append(inline, status, answer, insertRow, note);
+        const waiting = make('div', 'sl-ai-zone-waiting');
+        const spin = make('span', 'sl-ai-spin');
+        const waitText = make('span', 'sl-ai-wait', '已发送到 DSH，等待回答…');
+        const waitCancel = make('button', 'sl-btn', '取消');
+        waitCancel.type = 'button';
+        waitCancel.addEventListener('click', () => closeAiEdit());
+        waiting.append(spin, waitText, waitCancel);
+        waiting.style.display = 'none';
+        node.append(inline, waiting, status, answer, insertRow, note);
 
         const zone = { zoneId: null, node, line, request, answer, status, generate };
+        const layer = document.querySelector('.sl-layer') || document.body;
+        /* 在外观上"插入这一行"：Monaco 里放一个等高的空 view zone 把下面的代码
+           推开，输入框本身仍是编辑器外的浮动节点（避免 Monaco 抢焦点）。 */
+        const spacer = document.createElement('div');
+        spacer.className = 'sl-ai-spacer';
+        let zoneHeight = 0;
+        const place = () => {
+          try {
+            const rect = adapter.getScreenRect?.({ line, column });
+            const ed = adapter.raw?.getDomNode?.()?.getBoundingClientRect?.();
+            if (!rect || !ed) return;
+            node.style.width = `${ed.width}px`;
+            node.style.left = `${ed.left}px`;
+            node.style.top = `${rect.top + (rect.height || 18)}px`;
+          } catch { /* layout not ready */ }
+        };
+        const applyZone = (height) => {
+          const next = Math.max(44, Math.round(zone.fixedHeight || height || 44));
+          if (Math.abs(next - zoneHeight) < 4) { place(); return; }
+          zoneHeight = next;
+          try {
+            if (zone.zoneId) adapter.removeViewZone(zone.zoneId);
+            zone.zoneId = adapter.addViewZone(line, next, spacer);
+          } catch { /* editor disposed */ }
+          place();
+        };
+        const syncHeight = () => {
+          request.style.height = 'auto';
+          request.style.height = `${Math.min(160, Math.max(24, request.scrollHeight))}px`;
+          applyZone(node.offsetHeight);
+        };
+        const editorDom = adapter.raw?.getDomNode?.();
+        const onScroll = () => place();
+        const onResize = () => place();
+        node.addEventListener('pointerdown', (event) => {
+          event.stopPropagation();
+          request.focus();
+        });
+        node.addEventListener('mousedown', (event) => event.stopPropagation());
+        request.addEventListener('input', syncHeight);
+        editorDom?.addEventListener('scroll', onScroll, { passive: true });
+        window.addEventListener('resize', onResize);
+        layer.appendChild(node);
         aiZoneRef.current = zone;
         /* 空输入时点外面自动收起；已经有内容则保留（原版行为）。 */
         const onDocDown = (event) => {
@@ -3603,31 +3835,19 @@ ${following.join('\n')}
           if (zone.request.value.trim() === '') closeAiEdit();
         };
         document.addEventListener('pointerdown', onDocDown, true);
-        zone.cleanup = () => document.removeEventListener('pointerdown', onDocDown, true);
-        const resize = (height) => {
-          try {
-            if (zone.zoneId) adapter.removeViewZone(zone.zoneId);
-            zone.zoneId = adapter.addViewZone(line, height, node);
-          } catch { /* editor disposed */ }
+        zone.cleanup = () => {
+          if (zone.captureTimer) window.clearInterval(zone.captureTimer);
+          try { zone.captureStop?.(); } catch { /* ignore */ }
+          editorDom?.removeEventListener('scroll', onScroll);
+          window.removeEventListener('resize', onResize);
+          document.removeEventListener('pointerdown', onDocDown, true);
         };
-        resize(38);
-        /* The view zone spans Monaco's full layout width, which in mode C runs
-           under the DSH child window. Monaco positions the zone on the next
-           frame, so measure then and clamp to the visible strip; otherwise
-           生成/取消 end up under the child window. */
-        const clampZone = () => {
-          try {
-            const nodeRect = node.getBoundingClientRect();
-            if (nodeRect.left <= 0 || nodeRect.width <= 0) return;
-            const rootRect = document.getElementById('root')?.getBoundingClientRect();
-            const limit = mode === 'C' && rootRect && rootRect.left > nodeRect.left + 40
-              ? rootRect.left
-              : window.innerWidth;
-            const width = Math.max(240, Math.round(limit - nodeRect.left - 26));
-            node.style.width = `${width}px`;
-          } catch { /* layout not ready */ }
-        };
-        window.requestAnimationFrame(() => window.requestAnimationFrame(clampZone));
+        applyZone(node.offsetHeight || 52);
+        place();
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+          place();
+          request.focus();
+        }));
 
 
         cancel.addEventListener('click', () => closeAiEdit());
@@ -3635,7 +3855,7 @@ ${following.join('\n')}
           if (event.key === 'Escape') {
             event.preventDefault();
             closeAiEdit();
-          } else if (event.key === 'Enter') {
+          } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
             void run();
           }
@@ -3676,27 +3896,115 @@ ${following.join('\n')}
           }
           generate.disabled = true;
           regenerate.disabled = true;
-          status.textContent = '正在发送到 DSH…';
-          status.style.display = '';
+          const prompt = buildAiEditPrompt(requestText, line);
+          zone.fixedHeight = Math.max(44, Math.round(zoneHeight || node.offsetHeight || 44));
+          node.classList.remove('sl-ai-inline');
+          node.classList.add('sl-ai-waiting');
+          inline.style.display = 'none';
+          waiting.style.display = 'flex';
+          waitText.textContent = '已发送到 DSH，等待回答…';
+          node.style.height = `${Math.max(40, zone.fixedHeight - 2)}px`;
+          applyZone(zone.fixedHeight);
+          place();
+          status.style.display = 'none';
+          const prevMode = mode;
           try {
-            await askAiRaw(buildAiEditPrompt(requestText, line));
-            /* 发送/生成期间用户可能按 Esc / 点外面 / 换文件：closeAiEdit 已经移除
-               view zone 并把它从 aiZoneRef 摘掉，迟到的结果一律丢弃。 */
+            const ui = ctx.get('uiConversation');
+            let chat = null;
+            try {
+              chat = ui && sessionId ? ui.binding(sessionId).target('chat') : null;
+            } catch { chat = null; }
+            /* target 只有被订阅后才激活并开始产出快照。 */
+            try { if (chat?.subscribe) zone.captureStop = chat.subscribe(() => {}); } catch { /* ignore */ }
+            const baselineNodes = chat?.getSnapshot?.()?.nodes?.values?.() ?? [];
+            const baseline = new Set(baselineNodes.map((node) => node.key));
+            const versionBefore = model.getAlternativeVersionId();
+            const restoreInput = (message) => {
+              zone.fixedHeight = null;
+              node.style.height = '';
+              node.classList.add('sl-ai-inline');
+              node.classList.remove('sl-ai-waiting');
+              inline.style.display = 'flex';
+              waiting.style.display = 'none';
+              status.textContent = message || '';
+              status.style.display = message ? '' : 'none';
+              syncHeight();
+            };
+            const sent = await promptToDsh(prompt, { silent: true });
+            if (!sent) throw new Error('没有发送到 DSH');
             if (aiZoneRef.current !== zone) return;
-            /* 回答由 DSH 面板负责，插件这边收摊。 */
-            closeAiEdit();
-            flashStatus('已发送到 DSH，回答在右侧面板');
+            if (!chat) {
+              restoreInput('已发送到 DSH；当前版本没有接对话快照，无法自动插入。');
+              return;
+            }
+            const startedAt = Date.now();
+            const applyInsert = (code, keepScroll) => {
+              const baseIndent = (/^\s*/u.exec(model.getLineContent(line)) || [''])[0];
+              const lines = code.replace(/\r\n/g, '\n').split('\n').map((value) => (value.trim() === ''
+                ? ''
+                : (value.startsWith(baseIndent) ? value : baseIndent + value)));
+              adapter.pushUndoStop?.();
+              adapter.insertAt?.({ line: line + 1, column: 1 }, `${lines.join('\n')}\n`);
+              adapter.flashInserted?.(line + 1, lines.length);
+              window.requestAnimationFrame(() => {
+                try { adapter.raw?.setScrollTop?.(keepScroll); } catch { /* ignore */ }
+              });
+              return lines.length;
+            };
+            const timer = window.setInterval(() => {
+              if (aiZoneRef.current !== zone) {
+                window.clearInterval(timer);
+                return;
+              }
+              try {
+                const snapshot = chat.getSnapshot?.();
+                const nodes = snapshot?.nodes?.values?.() ?? [];
+                const fresh = nodes.filter((node) => (node.kind === 'assistant-step' || node.kind === 'assistant')
+                  && !baseline.has(node.key) && node.data?.status === 'settled');
+                const waitingFresh = nodes.some((node) => (node.kind === 'assistant-step' || node.kind === 'assistant')
+                  && !baseline.has(node.key) && node.data?.status === 'running');
+                if (waitingFresh) waitText.textContent = 'DSH 正在生成…';
+                if (fresh.length > 0) {
+                  const last = fresh.slice().sort((a, b) => (a.anchorSeq || 0) - (b.anchorSeq || 0)).pop();
+                  const text = (last.data?.blocks || [])
+                    .filter((block) => block.kind === 'text')
+                    .map((block) => block.text)
+                    .join('');
+                  const code = extractInsertCode(text);
+                  if (code !== '') {
+                    window.clearInterval(timer);
+                    if (model.getAlternativeVersionId() !== versionBefore) {
+                      restoreInput('DSH 已直接修改文件，插件未重复插入。');
+                      return;
+                    }
+                    const keepScroll = adapter.raw?.getScrollTop?.() ?? 0;
+                    closeAiEdit();
+                    const count = applyInsert(code, keepScroll);
+                    if (prevMode !== 'C') setMode(prevMode);
+                    flashStatus(`已插入 ${count} 行，未保存；点一下编辑器临时底色消失`);
+                    return;
+                  }
+                }
+              } catch { /* snapshot not ready */ }
+              if (Date.now() - startedAt > 120000) {
+                window.clearInterval(timer);
+                if (aiZoneRef.current === zone) {
+                  restoreInput('没等到可插入的代码；回答在右侧 DSH 面板。');
+                }
+              }
+            }, 600);
+            zone.captureTimer = timer;
           } catch (error) {
             if (aiZoneRef.current !== zone) return;
-            status.textContent = `发送失败：${error?.message ?? error}`;
-            status.style.display = '';
+            restoreInput(`发送失败：${error?.message ?? error}`);
           } finally {
             generate.disabled = false;
             regenerate.disabled = false;
           }
         };
         request.focus();
-      }, [askAiRaw, buildAiEditPrompt, closeAiEdit, flashHint, flashStatus, mode, dshLeft]);
+        syncHeight();
+      }, [buildAiEditPrompt, closeAiEdit, flashHint, flashStatus, mode, dshLeft, promptToDsh, setMode]);
       openAiEditRef.current = openAiEditAt;
 
 
@@ -3954,7 +4262,7 @@ ${following.join('\n')}
           /* 顺序要紧：adapter.revealLine() 内部会 `setPosition({line: start})`，
              那会把选区清成单行 —— 以前"只选中签名 1 行"的真凶就是它
              （边界其实算对了）。所以先滚动、后设选区，最后一次写入生效。 */
-          adapter.revealLine?.(start, true);
+          /* 不滚动、不跳位置：只在当前位置把函数范围选上。 */
           adapter.setSelection({ start: { line: start, column: 1 }, end: { line: end, column: model.getLineMaxColumn(end) } });
           flashStatus(`已选中整个函数（${start}–${end} 行）`);
         } catch {
@@ -4629,21 +4937,22 @@ ${following.join('\n')}
         { label: '复制', shortcut: 'Ctrl+C', action: () => void copySelectionOrLine() },
         { label: '粘贴', shortcut: 'Ctrl+V', action: () => editorAction('editor.action.clipboardPasteAction') },
         { label: '全选', shortcut: 'Ctrl+A', action: () => editorAction('editor.action.selectAll') },
-        { label: '复制（带位置）', action: () => void copyWithLocation() },
         { sep: true },
         { label: '查找（本文件）', shortcut: 'Ctrl+F', action: () => revealFileFind() },
         { label: '查找（全项目）', shortcut: 'Ctrl+Shift+F', action: () => { setSymbolQuery(''); setSymbolOpen(true); } },
-        { label: '跳转行…', shortcut: 'Ctrl+G', action: () => editorAction('editor.action.gotoLine') },
+        { label: '跳转行…', action: () => setGotoLine('') },
         { sep: true },
         { label: '高亮光标处的词', shortcut: 'Shift+F8', action: () => toggleHighlight(adapterRef.current?.getWordAtCursor?.() ?? '') },
-        { label: '选中整个函数', action: () => selectFunction() },
-        { sep: true },
-        { label: '转成十六进制', action: () => convertNumber(16) },
-        { label: '转成十进制', action: () => convertNumber(10) },
-        { sep: true },
-        { label: '打开 #include 的头文件', action: () => void openInclude() },
-        { label: '谁引用了这个头文件', action: () => void findIncludeUsers() },
-        { label: '打开对应文件（.c/.h）', action: () => void openCounterpart() },
+        { label: '选中函数', action: () => selectFunction() },
+        { label: 'Git 信息', shortcut: 'Alt+G', action: () => { void openGitAt(cursorRef.current.line); } },
+        {
+          label: 'AI 解释',
+          action: () => setAiAsk({
+            word: adapterRef.current?.getWordAtCursor?.() ?? '',
+            line: cursorRef.current.line,
+            text: '',
+          }),
+        },
       ];
       const viewMenu = [
         { label: symbolPaneCollapsed ? '显示符号窗口' : '隐藏符号窗口', action: () => setSymbolPaneCollapsed((value) => !value) },
@@ -4843,7 +5152,12 @@ h('button', {
             + (dshBusy.busy
               ? (dshBusy.jobs > 0 ? ` · DSH 正在工作（${dshBusy.jobs} 个后台任务）` : ' · DSH 正在工作')
               : ''),
-          onClick: () => setMode((value) => (value === 'C' ? 'P' : 'C')),
+          onClick: () => {
+            if (mode === 'C') { setMode('P'); return; }
+            /* 打开 DSH 时默认与右侧全局窗同宽。 */
+            setDshWidth(globalWidth);
+            setMode('C');
+          },
         },
         'DSH',
         h('span', { className: `sl-dsh-orb${dshBusy.busy ? ' live' : ''}`, 'aria-hidden': true },
@@ -5055,7 +5369,13 @@ h('button', {
         onToggle: () => setContextCollapsed((value) => !value),
         onPreview: previewResult,
         onOpen: (item) => {
-          if (item?.file) void openFileAt(item.file, item.line);
+          if (item?.file) {
+            void openFileAt(item.file, item.line, {
+              column: item.column,
+              word: item.name || item.word || '',
+              flash: true,
+            });
+          }
         },
         onShowRefs: (word) => { void findReferencesRef.current?.(word); },
         aiConfig,
@@ -5345,14 +5665,26 @@ h('button', {
         ),
       )) : null;
 
+      const jumpToLine = (value) => {
+        const real = Math.round(Number(value));
+        const model = adapterRef.current?.raw.getModel();
+        if (!model || !Number.isFinite(real)) return;
+        const line = Math.max(1, Math.min(model.getLineCount(), real));
+        adapterRef.current.revealLine?.(line, true);
+        adapterRef.current.setSelection({ start: { line, column: 1 }, end: { line, column: 1 } });
+        adapterRef.current.focus?.();
+        setGotoLine(null);
+      };
+
       const menuWordKind = editorMenu?.word
         ? (outlineData.symbols.find((symbol) => symbol.name === editorMenu.word)?.kind ?? '')
         : '';
       const editorMenuItems = editorMenu === null ? [] : [
         {
-          label: '查找',
+          label: '定义',
+          shortcut: 'F12',
           disabled: editorMenu.word === '',
-          action: () => { void searchCodeRef.current?.(editorMenu.word); },
+          action: () => { void gotoDefinitionRef.current?.(editorMenu.word, { line: editorMenu.line, column: editorMenu.column }); },
         },
         {
           label: '调用',
@@ -5361,10 +5693,24 @@ h('button', {
           action: () => { void findReferencesRef.current?.(editorMenu.word, { line: editorMenu.line, column: editorMenu.column }); },
         },
         {
-          label: '定义',
-          shortcut: 'F12',
+          label: '查找',
           disabled: editorMenu.word === '',
-          action: () => { void gotoDefinitionRef.current?.(editorMenu.word, { line: editorMenu.line, column: editorMenu.column }); },
+          action: () => { void searchCodeRef.current?.(editorMenu.word); },
+        },
+        macroReady ? {
+          label: '展开宏',
+          disabled: editorMenu.word === '',
+          action: () => { void showMacroAt(editorMenu.word, editorMenu.line, editorMenu.column ?? 1); },
+        } : null,
+        {
+          label: 'Git 信息',
+          shortcut: 'Alt+G',
+          action: () => { void openGitAt(editorMenu.line); },
+        },
+        { sep: true },
+        {
+          label: '选中函数',
+          action: () => selectFunction(editorMenu.line),
         },
         {
           label: highlight?.word === editorMenu.word ? '取消高亮' : '高亮',
@@ -5373,37 +5719,12 @@ h('button', {
           action: () => { toggleHighlight(editorMenu.word); },
         },
         {
-          label: 'AI',
+          label: 'AI 解释',
+          accent: true,
           action: () => {
-            if (editorMenu.word) openAi('explain', editorMenu.word);
-            else openAi('explain', '');
+            setAiAsk({ word: editorMenu.word || '', line: editorMenu.line, text: '' });
+            setEditorMenu(null);
           },
-        },        macroReady ? {
-          label: '展开',
-          action: () => { void showMacroAt(editorMenu.word, editorMenu.line, editorMenu.column ?? 1); },
-        } : null,
-        { sep: true },
-        {
-          label: '显示上下文',
-          disabled: editorMenu.word === '',
-          action: () => { void showContextRef.current?.(editorMenu.word); },
-        },
-        {
-          label: '选中整个函数',
-          action: () => selectFunction(editorMenu.line),
-        },
-        { sep: true },
-        {
-          label: '打开对应文件（.c/.h）',
-          action: () => { void openCounterpart(); },
-        },
-        {
-          label: '打开 #include 的头文件',
-          action: () => { void openInclude(editorMenu.line); },
-        },
-        {
-          label: '谁引用了这个头文件',
-          action: () => { void findIncludeUsers(editorMenu.line); },
         },
         { sep: true },
         {
@@ -5411,24 +5732,26 @@ h('button', {
           action: () => { void copySelectionOrLine(); },
         },
         {
-          label: '复制（带位置）',
-          action: () => { void copyWithLocation(); },
+          label: '粘贴',
+          action: () => {
+            void (async () => {
+              let text = '';
+              try {
+                text = await navigator.clipboard.readText();
+              } catch {
+                flashHint('读不到剪贴板内容');
+                return;
+              }
+              if (text === '') return;
+              const adapter = adapterRef.current;
+              const pos = adapter?.raw.getPosition?.();
+              if (!adapter || !pos) return;
+              adapter.insertAt?.({ line: pos.lineNumber, column: pos.column }, text);
+              flashStatus?.('已粘贴');
+            })();
+          },
         },
-        {
-          label: '复制名称',
-          disabled: editorMenu.word === '',
-          action: () => { void copyText(editorMenu.word, `已复制 ${editorMenu.word}`); },
-        },
-        { sep: true },
-        {
-          label: '转成十六进制',
-          action: () => convertNumber(16),
-        },
-        {
-          label: '转成十进制',
-          action: () => convertNumber(10),
-        },
-      ];
+      ].filter(Boolean);
 
 
       const themeName = { light: '浅色', dark: '深色', sepia: '羊皮纸', mint: '薄荷', graphite: '石墨' }[activeTheme] ?? activeTheme;
@@ -5446,14 +5769,14 @@ h('button', {
         'aria-label': '选择项目目录',
       },
       h('div', { className: 'sl-about-head' },
-        h('div', { className: 'sl-about-brand', style: { fontSize: '17px' } }, '选择项目目录'),
+        h('div', { className: 'sl-about-brand', style: { fontSize: '17px' } }, '打开本地项目目录'),
         h('button', {
           type: 'button', className: 'sl-icon-btn', title: '关闭',
           onClick: () => setProjectOpen(false),
         }, h(Icon, { name: 'close', size: 14 })),
       ),
       h('p', { className: 'sl-about-lead' },
-        '选一个本地文件夹作为项目根目录；切换后标签页、索引、文件树都按新工程重新加载，DSH 会话工作区不变。'),
+        '选择一个文件夹作为项目根目录：单击文件夹进入，选好后点「打开此目录」。'),
       h('div', { className: 'sl-dir-top' },
         h('button', {
           type: 'button', className: 'sl-btn',
@@ -5503,7 +5826,7 @@ h('button', {
         className: 'sl-project-input',
         value: projectPath,
         spellCheck: false,
-        placeholder: '也可以直接输入绝对路径，回车打开',
+        placeholder: '或输入绝对路径，回车打开',
         'aria-label': '项目根目录',
         onChange: (event) => setProjectPath(event.target.value),
         onKeyDown: (event) => {
@@ -5515,17 +5838,12 @@ h('button', {
       }),
       projectError ? h('p', { className: 'sl-results-state sl-error' }, projectError) : null,
       h('div', { className: 'sl-about-actions' },
-        h('button', {
-          type: 'button', className: 'sl-btn',
-          disabled: projectBusy,
-          onClick: () => { void resetProjectDir(); },
-        }, '回到会话工作区'),
         h('button', { type: 'button', className: 'sl-btn', onClick: () => setProjectOpen(false) }, '取消'),
         h('button', {
           type: 'button', className: 'sl-btn primary',
           disabled: projectBusy || projectPath.trim() === '',
           onClick: () => { void openProjectDir(); },
-        }, projectBusy ? '打开中…' : '打开此项目'),
+        }, projectBusy ? '打开中…' : '打开此目录'),
       ),
       )) : null;
 
@@ -5992,6 +6310,97 @@ h('button', {
           enhancePanel,
           pathPopover,
           aiPanel,
+          gotoLine !== null ? h('div', {
+            className: 'sl-overlay',
+            role: 'presentation',
+            onMouseDown: (event) => {
+              if (event.target === event.currentTarget) setGotoLine(null);
+            },
+          },
+          h('div', { className: 'sl-about sl-goto', role: 'dialog', 'aria-modal': 'true', 'aria-label': '跳转行' },
+            h('div', { className: 'sl-about-head' },
+              h('div', { className: 'sl-about-brand', style: { fontSize: '16px' } }, '跳转行'),
+              h('button', {
+                type: 'button', className: 'sl-icon-btn', title: '关闭',
+                onClick: () => setGotoLine(null),
+              }, h(Icon, { name: 'close', size: 14 })),
+            ),
+            h('p', { className: 'sl-about-lead' }, '输入行号，回车跳转。'),
+            h('input', {
+              className: 'sl-goto-input',
+              type: 'text',
+              inputMode: 'numeric',
+              autoFocus: true,
+              value: gotoLine,
+              placeholder: '行号',
+              onChange: (event) => setGotoLine(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setGotoLine(null);
+                } else if (event.key === 'Enter') {
+                  event.preventDefault();
+                  jumpToLine(gotoLine);
+                }
+              },
+            }),
+            h('div', { className: 'sl-about-actions' },
+              h('button', { type: 'button', className: 'sl-btn', onClick: () => setGotoLine(null) }, '取消'),
+              h('button', { type: 'button', className: 'sl-btn primary', onClick: () => jumpToLine(gotoLine) }, '跳转'),
+            ),
+          )) : null,
+          aiAsk !== null ? h('div', {
+            className: 'sl-overlay',
+            role: 'presentation',
+            onMouseDown: (event) => {
+              if (event.target === event.currentTarget) setAiAsk(null);
+            },
+          },
+          h('div', { className: 'sl-about sl-ai-ask', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'AI 解释' },
+            h('div', { className: 'sl-about-head' },
+              h('div', { className: 'sl-about-brand', style: { fontSize: '16px' } }, 'AI 解释'),
+              h('button', {
+                type: 'button', className: 'sl-icon-btn', title: '关闭',
+                onClick: () => setAiAsk(null),
+              }, h(Icon, { name: 'close', size: 14 })),
+            ),
+            h('p', { className: 'sl-about-lead' },
+              `${aiAsk.word ? `符号 ${aiAsk.word} · ` : ''}${activePath}:${aiAsk.line}`),
+            h('textarea', {
+              className: 'sl-ai-ask-input',
+              autoFocus: true,
+              value: aiAsk.text,
+              placeholder: '想问什么？留空就是默认解释；Ctrl+Enter 发送',
+              spellCheck: false,
+              onChange: (event) => {
+                const text = event.target.value;
+                setAiAsk((previous) => (previous === null ? previous : { ...previous, text }));
+              },
+              onKeyDown: (event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setAiAsk(null);
+                } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                  event.preventDefault();
+                  const question = aiAsk.text.trim();
+                  openAi('explain', aiAsk.word, question, aiAsk.line);
+                  setAiAsk(null);
+                }
+              },
+            }),
+            h('div', { className: 'sl-about-actions' },
+              h('button', { type: 'button', className: 'sl-btn', onClick: () => setAiAsk(null) }, '取消'),
+              h('button', {
+                type: 'button',
+                className: 'sl-btn primary',
+                onClick: () => {
+                  const question = aiAsk.text.trim();
+                  openAi('explain', aiAsk.word, question, aiAsk.line);
+                  setAiAsk(null);
+                },
+              }, '发送到 DSH'),
+            ),
+          )) : null,
           h(SlContextMenu, {
             menu: editorMenu,
             items: editorMenuItems,
@@ -6003,8 +6412,92 @@ h('button', {
           h(SlMacroPop, {
             data: macroPop,
             onClose: () => setMacroPop(null),
-            onJump: (file, line) => { setMacroPop(null); void openFileAt(file, line); },
-          }),          h(SlFloatActions, {
+            onJump: (file, line) => {
+              setMacroPop(null);
+              void openFileAt(file, line, { word: macroPop?.name || '', flash: true });
+            },
+          }),          gitWin !== null ? h(SlGitWindow, {
+            state: gitWin,
+            onClose: () => {
+              gitSeqRef.current += 1;
+              setGitWin(null);
+            },
+            onMode: (mode) => {
+              setGitWin((previous) => (previous === null ? previous : { ...previous, mode }));
+            },
+            onSelectFile: (file) => {
+              setGitWin((previous) => (previous === null ? previous : { ...previous, selectedFile: file }));
+              const patch = gitWin?.patch;
+              if (patch) {
+                const cached = gitWin?.fileDiffs?.[file];
+                if (!cached || (cached.loading !== true && (!cached.hunks || cached.hunks.length === 0))) {
+                  const sha = gitWin.viewSha || gitWin.info?.blame?.sha || '';
+                  void loadGitFile(gitWin.path, sha, file, gitWin.line);
+                }
+              }
+            },
+            onTogglePatchFile: (file) => {
+              const previous = gitWin;
+              if (previous === null) return;
+              const keys = previous.patchOpen || {};
+              const current = Object.prototype.hasOwnProperty.call(keys, file)
+                ? keys[file] === true
+                : file === (previous.info?.blame?.origFile || '');
+              const nextOpen = !current;
+              if (nextOpen && previous.patch) {
+                const cached = previous.fileDiffs?.[file];
+                if (!cached || (cached.loading !== true && (!cached.hunks || cached.hunks.length === 0))) {
+                  const sha = previous.viewSha || previous.info?.blame?.sha || '';
+                  void loadGitFile(previous.path, sha, file, previous.line);
+                }
+              }
+              setGitWin((prev) => (prev === null ? prev : {
+                ...prev, patchOpen: { ...(prev.patchOpen || {}), [file]: nextOpen },
+              }));
+            },
+            onCollapseAll: () => setGitWin((previous) => {
+              if (previous === null) return previous;
+              const closed = {};
+              for (const file of previous.patch?.files || []) closed[file.path] = false;
+              return { ...previous, patchOpen: closed };
+            }),
+            onExpandAll: () => {
+              const previous = gitWin;
+              if (previous === null || previous.patch === null) return;
+              const files = previous.patch.files || [];
+              /* 一律按文件懒加载：最多一次批量取 12 个，其余逐个点。 */
+              const targets = files.slice(0, 12).map((row) => row.path);
+              const sha = previous.viewSha || previous.info?.blame?.sha || '';
+              for (const file of targets) {
+                const cached = previous.fileDiffs?.[file];
+                if (!cached || (cached.loading !== true && (!cached.hunks || cached.hunks.length === 0))) {
+                  void loadGitFile(previous.path, sha, file, previous.line);
+                }
+              }
+              const opened = {};
+              for (const file of targets) opened[file] = true;
+              setGitWin((prev) => (prev === null ? prev : {
+                ...prev, patchOpen: { ...(prev.patchOpen || {}), ...opened },
+              }));
+            },
+            onLater: (sha) => {
+              if (!gitWin?.info) return;
+              setGitWin((previous) => (previous === null ? previous : {
+                ...previous,
+                viewSha: sha,
+                patchLoading: true,
+                patch: null,
+                patchOpen: {},
+                fileDiffs: {},
+                selectedFile: '',
+                extras: null,
+              }));
+              void loadGitPatch(gitWin.path, sha, null, gitWin.line);
+              void loadGitExtras(gitWin.path, sha, gitWin.line);
+            },
+            onRetry: () => { void openGitAt(gitWin?.line || 1, true); },
+          }) : null,
+          h(SlFloatActions, {
             bar: floatBar,
             onAction: runFloatAction,
             onClose: () => setFloatBar(null),
@@ -6019,7 +6512,15 @@ h('button', {
               if ((resultWin?.kind ?? 'find') === 'find') { void runFind('idx', word); return; }
               rerunResult(resultWin?.kind ?? 'find', word, resultWin?.scope);
             },
-            onOpen: (hit) => { if (hit?.file) void openFileAt(hit.file, hit.line); },
+            onOpen: (hit) => {
+              if (hit?.file) {
+                void openFileAt(hit.file, hit.line, {
+                  column: hit.column,
+                  word: hit.word || (resultWin?.kind === 'find' ? (resultWin?.word || '') : ''),
+                  flash: true,
+                });
+              }
+            },
             onSelect: (index, hit) => {
               setResultWin((previous) => (previous ? { ...previous, selected: index } : previous));
               void loadResultPreview(hit);
@@ -6043,7 +6544,7 @@ h('button', {
             needsIndex: symbolNeedsIndex,
             onQuery: setSymbolQuery,
             onSelect: (item) => {
-              void openFileAt(item.file, item.line);
+              void openFileAt(item.file, item.line, { word: item.name, flash: true });
               setSymbolOpen(false);
             },
             onClose: () => setSymbolOpen(false),

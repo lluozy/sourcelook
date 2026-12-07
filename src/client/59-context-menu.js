@@ -36,7 +36,7 @@
           key: `${item.label}-${index}`,
           type: 'button',
           role: 'menuitem',
-          className: `sl-ctx-item${item.danger ? ' danger' : ''}`,
+          className: `sl-ctx-item${item.danger ? ' danger' : ''}${item.accent ? ' accent' : ''}`,
           disabled: item.disabled === true,
           onClick: () => {
             onClose();

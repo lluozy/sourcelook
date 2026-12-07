@@ -18,6 +18,7 @@ import { serveStatic } from './host/static.mjs';
 
 const require = createRequire(import.meta.url);
 const svc = require('./host/fs-service.js');
+const gitSvc = require('./host/git-service.js');
 const ai = require('./host/ai-service.js');
 
 let electronApi = null;
@@ -707,6 +708,35 @@ export function apply(ctx, config = {}) {
         ? await svc.findDefinition(name, relative, { line, column })
         : await svc.findReferences(name, relative, { limit, fileOnly, fn: fnName, localText, line, kind: kindParam, parent: parentParam });
       sendJson(res, 200, result);
+      return;
+    }
+    /* Git history for one line (context menu / Alt+G). Read-only and on demand;
+       a missing git returns { ok:false, reason:'noGit', install:{...} }. */
+    if (req.method === 'GET'
+      && (subpath === '/git/line' || subpath === '/git/extras'
+        || subpath === '/git/commit' || subpath === '/git/diff')) {
+      const gitRoot = resolveRoot(sessionId);
+      const gitRel = url.searchParams.get('path') ?? '';
+      if (gitRel === '' || gitRoot === '') {
+        throw httpError(400, 'invalid_path', 'A project file path is required.');
+      }
+      const gitLine = Number(url.searchParams.get('line') || 0) || 0;
+      const gitSha = url.searchParams.get('sha') ?? '';
+      if (url.searchParams.get('refresh') === '1') gitSvc.resetCaches();
+      if (subpath === '/git/line') {
+        sendJson(res, 200, await gitSvc.lineInfo(gitRoot, gitRel, gitLine));
+      } else if (subpath === '/git/extras') {
+        sendJson(res, 200, await gitSvc.lineExtras(gitRoot, gitRel, gitSha, gitLine));
+      } else if (subpath === '/git/commit') {
+        sendJson(res, 200, await gitSvc.commitFiles(gitRoot, gitRel, gitSha));
+      } else if (url.searchParams.get('mode') === 'file') {
+        sendJson(res, 200, await gitSvc.compareFile(
+          gitRoot, gitRel, gitSha, url.searchParams.get('file') ?? '', gitLine,
+          Number(url.searchParams.get('hl') || 0) || 0,
+        ));
+      } else {
+        sendJson(res, 200, await gitSvc.patchAll(gitRoot, gitRel, gitSha));
+      }
       return;
     }
     throw httpError(404, 'not_found', `Unknown SourceLook endpoint: ${req.method} ${subpath}`);

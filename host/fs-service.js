@@ -542,6 +542,56 @@ let cacheDir = path.join(os.homedir(), '.code-reader', 'index');
 
 function setCacheDir(dir) {
   if (dir) cacheDir = dir;
+  localIndexDirs.clear();
+}
+
+/* 本地项目的索引放在项目自己的 `.sourcelook/` 里：删项目目录时索引一起走，
+   也避免插件目录里堆一堆哈希文件。点开头，扫描/文件树本来就会跳过。
+   项目目录不可写（只读挂载等）时退回插件缓存目录，仍按哈希分文件。 */
+const LOCAL_INDEX_DIR = '.sourcelook';
+const localIndexDirs = new Map();
+
+function rootHash(root) {
+  return crypto.createHash('sha1').update(root).digest('hex').slice(0, 16);
+}
+
+function localIndexDir(root) {
+  if (localIndexDirs.has(root)) return localIndexDirs.get(root);
+  const dir = path.join(root, LOCAL_INDEX_DIR);
+  let chosen = dir;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    /* 项目若是 git 仓库，顺手让 git 忽略这层缓存目录。 */
+    const ignore = path.join(dir, '.gitignore');
+    if (!fs.existsSync(ignore)) fs.writeFileSync(ignore, '*\n');
+  } catch {
+    chosen = cacheDir;
+  }
+  localIndexDirs.set(root, chosen);
+  return chosen;
+}
+
+/* 旧版本把本地索引放在插件 data/index 下；第一次打开时把它搬到项目目录。
+   同一卷是 rename（瞬时），跨卷才 copy。搬不动就继续用旧位置。 */
+async function adoptLegacyIndex(root) {
+  if (isRemoteRoot(root)) return;
+  const dir = localIndexDir(root);
+  if (dir === cacheDir) return;
+  const pairs = [
+    [path.join(cacheDir, rootHash(root) + '.idx.json'), indexFileFor(root)],
+    [path.join(cacheDir, rootHash(root) + '.crdb'), binaryFileFor(root)],
+  ];
+  for (const [from, to] of pairs) {
+    if (fs.existsSync(to) || !fs.existsSync(from)) continue;
+    try {
+      await fsp.rename(from, to);
+    } catch {
+      try {
+        await fsp.copyFile(from, to);
+        await fsp.unlink(from);
+      } catch { /* keep the old one; next save lands in the new place */ }
+    }
+  }
 }
 
 /* 远程项目的索引存放在**项目自己的** <root>/.kernelscope/ 里：那台机器上的
@@ -553,8 +603,10 @@ const REMOTE_INDEX_DB = 'index.crdb';
 
 function indexFileFor(root) {
   if (isRemoteRoot(root)) return remoteFs.join(root, REMOTE_INDEX_DIR + '/' + REMOTE_INDEX_JSON);
-  const hash = crypto.createHash('sha1').update(root).digest('hex').slice(0, 16);
-  return path.join(cacheDir, hash + '.idx.json');
+  const dir = localIndexDir(root);
+  return dir === cacheDir
+    ? path.join(cacheDir, rootHash(root) + '.idx.json')
+    : path.join(dir, 'index.json');
 }
 
 /**
@@ -618,8 +670,10 @@ async function kconfigDeclOf(name, nearRel) {
  *  the JSON one is what the UI renders, this one is what queries search. */
 function binaryFileFor(root) {
   if (isRemoteRoot(root)) return remoteFs.join(root, REMOTE_INDEX_DIR + '/' + REMOTE_INDEX_DB);
-  const hash = crypto.createHash('sha1').update(root).digest('hex').slice(0, 16);
-  return path.join(cacheDir, hash + '.crdb');
+  const dir = localIndexDir(root);
+  return dir === cacheDir
+    ? path.join(cacheDir, rootHash(root) + '.crdb')
+    : path.join(dir, 'index.crdb');
 }
 
 /** 远程索引在本机的临时副本是否仍与远端一致（size + mtime 足以判定）。 */
@@ -888,9 +942,9 @@ async function saveRemoteIndex(idx) {
 async function saveIndex(idx) {
   if (isRemoteRoot(idx.root) && remoteFor(idx.root)) return saveRemoteIndex(idx);
 
-  await fsp.mkdir(cacheDir, { recursive: true });
   const finalJson = indexFileFor(idx.root);
   const finalDb = binaryFileFor(idx.root);
+  await fsp.mkdir(path.dirname(finalJson), { recursive: true });
   const tmpJson = finalJson + '.tmp';
   const tmpDb = finalDb + '.tmp';
 
@@ -932,6 +986,8 @@ async function saveIndex(idx) {
 
 async function readDiskIndex(root) {
   const io = ioFor(root);
+  /* 旧版索引在插件缓存目录里：第一次读之前搬到项目的 .sourcelook/。 */
+  if (!isRemoteRoot(root)) await adoptLegacyIndex(root);
   /* Leftovers from an interrupted save are never part of the live index. */
   try { await io.unlink(indexFileFor(root) + '.tmp'); } catch { /* none */ }
   try { await io.unlink(binaryFileFor(root) + '.tmp'); } catch { /* none */ }
@@ -3700,7 +3756,7 @@ function builtinNoteOf(name, rel) {
   return (map && map[name]) || '';
 }
 
-async function findDefinition(name, rel, options) {
+async function findDefinitionRaw(name, rel, options) {
   const opts = options && typeof options === 'object' ? options : {};
   const want = String(name || '').trim();
   if (!want) return { name: '', definitions: [], needsIndex: !currentIndex() };
@@ -3986,15 +4042,20 @@ async function findDefinition(name, rel, options) {
     if (proto !== null) {
       const defs = mapSymbols(d, proto.fn, { kinds: ['function'], limit: 40 }, pool)
         .filter((s) => !s.prototype);
-      const items = defs.slice(0, 6).map((s) => ({
-        file: s.file, line: s.line, name: proto.fn, kind: 'function'
-      }));
+      /* 形参本身没有独立定义：把「原型里的形参」作为第一条列出（否则界面
+         只剩函数实现，看起来像把形参分类成了函数），函数实现排后面供跳转。 */
+      const items = [
+        { file: rel, line, name: want, kind: 'parameter' },
+        ...defs.slice(0, 5).map((s) => ({
+          file: s.file, line: s.line, name: proto.fn, kind: 'function'
+        })),
+      ];
       return {
         ...result([]),
         status: 'protoParam',
         note: `\`${want}\` 是函数 \`${proto.fn}\` 原型里的形参；形参的"定义"在函数实现里`,
         items,
-        target: items[0] || null
+        target: items[1] || items[0] || null
       };
     }
   }
@@ -4065,6 +4126,145 @@ async function findDefinition(name, rel, options) {
 }
 
 /** Which layers are live for this project, so the UI can say so out loud. */
+/* ---- 定义卡的显示清洗（条件宏 / 重复记录） -------------------------------
+ *
+ * 索引里每条符号都带「条件编译链」(`config`)。对**文件级 include guard** 来说，
+ * 这个信息对读者没有区分度（头文件里每一行都带着它），显示层只该在有多个
+ * 候选、或当前配置不编译时才提条件。清洗放在查询出口，不改索引。
+ *
+ * 另外匿名 struct/union 的成员在索引里会重复两条（已知 bug，见
+ * RECOMPILE-TODO.md）。重建之前先在这里按「同一处声明」去重，定义区不显示
+ * 两行一模一样的记录。
+ */
+const GUARD_CACHE = new Map();
+const PARENT_KIND_CACHE = new Map();
+
+/** 文件头的 include guard 宏名（不是 include guard 返回空串）。 */
+function includeGuardNameOf(text) {
+  const src = String(text || '');
+  const head = src.slice(0, 4096);
+  const m = /^[ \t]*#[ \t]*ifndef[ \t]+([A-Za-z_]\w*)/m.exec(head);
+  if (!m) return '';
+  const name = m[1];
+  const def = new RegExp('^[ \\t]*#[ \\t]*define[ \\t]+' + name + '(?![A-Za-z0-9_])', 'm').exec(src);
+  if (!def || def.index < m.index) return '';
+  /* ifndef 与 define 之间只允许注释 / 空行 / #pragma，否则不是文件守卫。 */
+  const between = src.slice(m.index + m[0].length, def.index)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/^[ \t]*#[ \t]*pragma[^\n]*$/gm, '');
+  if (/[^ \t\r\n]/.test(between)) return '';
+  /* 末尾必须收在 #endif，避免把"文件中间某个 #ifndef 块"当成守卫。 */
+  const tail = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '').trim();
+  if (!/#[ \t]*endif[ \t]*$/u.test(tail)) return '';
+  return name;
+}
+
+async function includeGuardOf(d, rel) {
+  if (!rel) return '';
+  const fid = d && typeof d.fileIdOf === 'function' ? d.fileIdOf(rel) : -1;
+  const mtime = fid >= 0 ? (d.file(fid).mtime || 0) : 0;
+  const key = rel + '\u0000' + mtime;
+  if (GUARD_CACHE.has(key)) return GUARD_CACHE.get(key);
+  let guard = '';
+  try {
+    guard = includeGuardNameOf(await ioFor(projectRoot).readText(pjoin(projectRoot, rel)));
+  } catch {
+    guard = '';
+  }
+  GUARD_CACHE.set(key, guard);
+  if (GUARD_CACHE.size > 4000) GUARD_CACHE.clear();
+  return guard;
+}
+
+/** 从条件链里剥掉 include guard 标签（`[!_FOO_H]` / `[_FOO_H]`）。 */
+function stripGuardLabel(config, guard) {
+  const text = String(config || '');
+  if (text === '' || !guard) return text;
+  const re = new RegExp('\\[!?[ \\t]*' + guard + '[ \\t]*\\]', 'g');
+  return text.replace(re, '').replace(/[ \t]{2,}/g, ' ').trim();
+}
+
+/** 成员所属容器的 kind（struct / union / enum / class / typedef）。
+ *
+ *  索引里成员的 `parent` 只有名字，没有容器种类；定义区要显示
+ *  `[struct inet_listen_hashbucket]` 时不能一律写 struct（union 成员会错）。
+ *  按名字查一次符号表，结果缓存。 */
+function parentKindOf(d, name) {
+  if (!name) return '';
+  const key = projectRoot + '\u0000' + name;
+  if (PARENT_KIND_CACHE.has(key)) return PARENT_KIND_CACHE.get(key);
+  let kind = '';
+  try {
+    const rows = mapSymbols(d, name, {
+      kinds: ['struct', 'union', 'class', 'enum', 'typedef'], limit: 6
+    }, null);
+    for (const wanted of ['struct', 'union', 'class', 'enum', 'typedef']) {
+      if (rows.some((r) => r.kind === wanted)) { kind = wanted; break; }
+    }
+  } catch {
+    kind = '';
+  }
+  PARENT_KIND_CACHE.set(key, kind);
+  if (PARENT_KIND_CACHE.size > 2000) PARENT_KIND_CACHE.clear();
+  return kind;
+}
+
+async function decorateDefinitions(d, res) {
+  const rows = res && Array.isArray(res.definitions) ? res.definitions : null;
+  if (!rows || rows.length === 0) return res;
+  const files = [];
+  for (const r of rows) {
+    if (r && r.file && files.indexOf(r.file) < 0) files.push(r.file);
+  }
+  const guards = new Map();
+  await Promise.all(files.map(async (file) => {
+    guards.set(file, await includeGuardOf(d, file));
+  }));
+  for (const r of rows) {
+    if (!r) continue;
+    r.config = stripGuardLabel(r.config, guards.get(r.file) || '');
+    /* 当前配置下这一处编不编译：定义区用它来提示「当前配置不编译」，
+       也让"条件宏只在有区分度时才显示"有依据（unknown 不算不编译）。 */
+    r.live = livenessOf(r.config, r.file);
+    /* 只有成员才显示所属容器；变量/函数的 parent 是它们所在的作用域名
+       （变量 `st` 的 parent 是函数 `listening_get_next`），不能当成类型。 */
+    if (d && (r.kind || '') === 'member' && r.parent) {
+      r.parentKind = parentKindOf(d, r.parent);
+    }
+  }
+  /* 同一处声明只留一条：成员优先于其它 kind（重复来源见 RECOMPILE-TODO.md）。 */
+  const byPlace = new Map();
+  const kept = [];
+  for (const r of rows) {
+    if (!r) continue;
+    const key = [r.file || '', r.line || 0, r.parent || '', r.name || ''].join('\u0000');
+    const prev = byPlace.get(key);
+    if (!prev) {
+      byPlace.set(key, r);
+      kept.push(r);
+      continue;
+    }
+    if ((prev.kind || '') !== 'member' && (r.kind || '') === 'member') {
+      const at = kept.indexOf(prev);
+      if (at >= 0) kept[at] = r;
+      byPlace.set(key, r);
+    }
+  }
+  res.definitions = kept;
+  return res;
+}
+
+/** 定义查询出口：C 专用路径与通用路径共用同一层清洗。 */
+async function findDefinition(name, rel, options) {
+  const res = await findDefinitionRaw(name, rel, options);
+  try {
+    return await decorateDefinitions(ensureDb(), res);
+  } catch {
+    return res;
+  }
+}
+
 function analysisLayers() {
   const idx = currentIndex();
   return {

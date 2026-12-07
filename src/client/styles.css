@@ -2420,7 +2420,6 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
   color: var(--sl-syn-fn, #2470c4) !important;
   font-weight: 700 !important;
   letter-spacing: .1px;
-  text-shadow: 0 1px 1px rgba(0, 0, 0, .2), 0 0 1px rgba(0, 0, 0, .16);
 }
 .monaco-editor .syn-macro { color: var(--sl-syn-macro, #b04a3c) !important; font-weight: 600 !important; }
 
@@ -2709,6 +2708,8 @@ body[data-ds-dark-theme] .sl-layer .sl-topbar { background: #272b32; border-bott
   padding: 0 10px;
   gap: 7px;
   justify-content: center;
+  align-items: center;
+  line-height: 16px;
   color: var(--sl-accent);
   background: rgba(0, 95, 184, .12);
   border-color: transparent;
@@ -3166,6 +3167,31 @@ body[data-ds-dark-theme] .sl-layer .sl-topbar { background: #272b32; border-bott
   color: var(--sl-text);
 }
 .sl-layer .cw-local-row.is-def .cw-local-code { color: var(--sl-text); }
+/* 成员归属（`∈ struct foo`）：右对齐、弱化、可点击跳到结构体定义。 */
+.sl-layer .cw-owner {
+  flex: 0 0 auto;
+  color: var(--sl-text-3);
+  font-family: var(--sl-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sl-layer .cw-owner:hover { color: var(--sl-accent); text-decoration: underline; }
+/* 条件链可能很长（多个 #ifdef 叠加），截断但要保证悬停能看全。 */
+.sl-layer .cw-local-row .cw-cond {
+  flex: 0 1 auto;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sl-layer .cw-local-head .cw-cond {
+  flex: 0 1 auto;
+  max-width: 44%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .sl-layer .cw-line { display: flex; gap: 10px; }
 .sl-layer .cw-no {
@@ -3177,8 +3203,16 @@ body[data-ds-dark-theme] .sl-layer .sl-topbar { background: #272b32; border-bott
   user-select: none;
 }
 .sl-layer .cw-src { white-space: pre; }
-.sl-layer .cw-line.hit { background: rgba(214, 158, 0, .07); }
-.sl-layer .cw-hit { background: #ffe6a8; color: #4a3a12; border-radius: 3px; box-shadow: 0 0 0 1px rgba(191, 140, 0, .2); }
+.sl-layer .cw-line.hit {
+  background: var(--sl-hit-line);
+  box-shadow: inset 2px 0 0 var(--sl-hit-edge);
+}
+.sl-layer .cw-line.hit .cw-no { color: var(--sl-cond-fg); font-weight: 600; }
+.sl-layer .cw-hit {
+  background: var(--sl-hit-bg-soft);
+  color: inherit;
+  border-radius: 3px;
+}
 
 /* C colouring inside the context window, same palette as the editor */
 .sl-layer .c-com { color: var(--sl-syn-com); font-style: italic; }
@@ -3422,11 +3456,13 @@ html[data-windows-titlebar][data-sourcelook-mode="C"] #root .mP3x-q_frame::befor
 }
 .sl-layer .sl-dsh-orb {
   display: inline-flex;
-  width: 17px;
-  height: 17px;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   flex: none;
 }
-.sl-layer .sl-dsh-orb svg { display: block; }
+.sl-layer .sl-dsh-orb svg { display: block; width: 16px; height: 16px; }
 .sl-layer .sl-dsh-win { opacity: .9; }
 .sl-layer .sl-dsh-orb.live .sl-dsh-win {
   /* 四个小方块依次亮起；只动 opacity，不旋转、不改布局。 */
@@ -3481,6 +3517,19 @@ html[data-sourcelook-mode="C"] #root {
   --sl-hit-bg: #ffe6a8;
   --sl-hit-fg: #4a3a12;
   --sl-hit-line: rgba(214, 158, 0, .07);
+  --sl-hit-edge: rgba(191, 140, 0, .55);
+  --sl-hit-bg-soft: rgba(214, 158, 0, .18);
+  --sl-hit-bg-faint: rgba(214, 158, 0, .08);
+  --sl-git-add-bg: #e6ffec;
+  --sl-git-add-num: #ccffd8;
+  --sl-git-del-bg: #ffebe9;
+  --sl-git-del-num: #ffd7d5;
+  --sl-git-hunk-bg: #f6f8fa;
+  --sl-git-hunk-fg: #57606a;
+  --sl-jump-line: rgba(255, 196, 0, .26);
+  --sl-jump-edge: rgba(214, 158, 0, .95);
+  --sl-jump-word: #ffd166;
+  --sl-jump-word-fg: #3b2b00;
   --sl-cond-bg: rgba(214, 158, 0, .12);
   --sl-cond-fg: #8a6410;
   --sl-shadow: 0 10px 28px rgba(0, 0, 0, .16);
@@ -3519,6 +3568,19 @@ body[data-ds-dark-theme] .sl-layer[data-sl-theme="dark"] {
   --sl-hit-bg: #574413;
   --sl-hit-fg: #ffd98a;
   --sl-hit-line: rgba(255, 217, 138, .08);
+  --sl-hit-edge: rgba(255, 217, 138, .55);
+  --sl-hit-bg-soft: rgba(255, 217, 138, .22);
+  --sl-hit-bg-faint: rgba(255, 217, 138, .12);
+  --sl-git-add-bg: rgba(46, 160, 67, .15);
+  --sl-git-add-num: rgba(46, 160, 67, .32);
+  --sl-git-del-bg: rgba(248, 81, 73, .15);
+  --sl-git-del-num: rgba(248, 81, 73, .32);
+  --sl-git-hunk-bg: rgba(110, 118, 129, .14);
+  --sl-git-hunk-fg: #9aa4b2;
+  --sl-jump-line: rgba(255, 196, 0, .21);
+  --sl-jump-edge: rgba(255, 200, 90, .95);
+  --sl-jump-word: rgba(255, 196, 0, .68);
+  --sl-jump-word-fg: #fff3c4;
   --sl-cond-bg: rgba(255, 200, 90, .14);
   --sl-cond-fg: #e5c07b;
   --sl-shadow: 0 10px 28px rgba(0, 0, 0, .5);
@@ -3696,8 +3758,30 @@ body[data-ds-dark-theme] .sl-layer .sl-topbar,
 .sl-layer .cw-local-head.active { background: var(--sl-hover); }
 .sl-layer .cw-local-row:hover { background: var(--sl-hover-soft); }
 .sl-layer .cw-cond { background: var(--sl-cond-bg); color: var(--sl-cond-fg); }
-.sl-layer .cw-line.hit { background: var(--sl-hit-line); }
-.sl-layer .cw-hit { background: var(--sl-hit-bg); color: var(--sl-hit-fg); }
+.sl-layer .cw-line.hit {
+  background: var(--sl-hit-line);
+  box-shadow: inset 2px 0 0 var(--sl-hit-edge);
+}
+.sl-layer .cw-line.hit .cw-no { color: var(--sl-cond-fg); font-weight: 600; }
+.sl-layer .cw-hit { background: var(--sl-hit-bg-soft); color: inherit; }
+/* 引用卡里的关键字再用淡一档：那一栏是扫读列表，不需要和主窗口抢注意力。 */
+.sl-layer .cw-refs-col .cw-hit {
+  background: rgba(88, 190, 120, .14);
+  color: inherit;
+  border-radius: 3px;
+}
+/* 跳转落点：主窗口当前行临时更显眼 + 关键字高亮（用户一动就退场）。 */
+.sl-layer .sl-jump-line {
+  background: var(--sl-jump-line);
+  box-shadow: inset 4px 0 0 var(--sl-jump-edge);
+}
+.sl-layer .sl-jump-word {
+  background: var(--sl-jump-word);
+  color: var(--sl-jump-word-fg) !important;
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px var(--sl-jump-edge);
+  font-weight: 700 !important;
+}
 
 /* ----------------------------------------------------------------- statusbar */
 .sl-layer .sl-statusbar {
@@ -4328,7 +4412,11 @@ html[data-windows-titlebar][data-sourcelook-mode="C"] #root .mP3x-q_frame::befor
   color: var(--sl-text, #1f1f1f);
 }
 .sl-rw-cline { display: flex; gap: 10px; white-space: pre; }
-.sl-rw-cline.hit { background: var(--sl-hit-line, rgba(214, 158, 0, .07)); }
+.sl-rw-cline.hit {
+  background: var(--sl-hit-line, rgba(214, 158, 0, .07));
+  box-shadow: inset 2px 0 0 var(--sl-hit-edge, rgba(191, 140, 0, .55));
+}
+.sl-rw-cline.hit .sl-rw-no { color: var(--sl-cond-fg, #8a6410); opacity: 1; font-weight: 600; }
 .sl-rw-no {
   flex: 0 0 46px;
   text-align: right;
@@ -5910,3 +5998,570 @@ html[data-sourcelook-mode="C"] .sl-layer .sl-crumb-path {
 }
 .sl-layer .sl-brand .sl-menu-btn:hover { background: transparent; }
 .sl-layer .sl-brand .sl-menu-caret { opacity: .4; }
+
+/* ------------------------- Git 信息窗（1.5.129） ------------------------- */
+.sl-layer .sl-git-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  pointer-events: none;
+}
+.sl-layer .sl-git-win {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  width: min(1040px, calc(100vw - 60px));
+  height: min(640px, calc(100vh - 80px));
+  min-width: 520px;
+  min-height: 280px;
+  border: 1px solid var(--sl-border-strong, #c9d3df);
+  border-radius: 10px;
+  background: var(--sl-surface, #fff);
+  box-shadow: var(--sl-shadow, 0 10px 28px rgba(0, 0, 0, .16));
+  overflow: hidden;
+  pointer-events: auto;
+}
+.sl-layer .sl-git-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--sl-border, #e3e3e3);
+  background: var(--sl-pane-bg, #f6f6f6);
+  cursor: move;
+  user-select: none;
+}
+.sl-layer .sl-git-head-title { font-weight: 600; color: var(--sl-text); }
+.sl-layer .sl-git-head-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sl-text-3);
+  font-family: var(--sl-mono);
+  font-size: 11.5px;
+}
+.sl-layer .sl-git-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sl-text-2);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+.sl-layer .sl-git-close:hover { background: var(--sl-hover-soft); color: var(--sl-text); }
+.sl-layer .sl-git-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.sl-layer .sl-git-state {
+  padding: 18px 16px;
+  color: var(--sl-text-2);
+  font-size: 12.5px;
+}
+.sl-layer .sl-git-install-title { font-size: 14px; font-weight: 600; color: var(--sl-text); margin-bottom: 6px; }
+.sl-layer .sl-git-install-text { margin-bottom: 10px; }
+.sl-layer .sl-git-install-note { margin-top: 8px; color: var(--sl-text-3); font-size: 11.5px; }
+.sl-layer .sl-git-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  font-size: 12px;
+}
+.sl-layer .sl-git-cmd-label { width: 120px; color: var(--sl-text-3); }
+.sl-layer .sl-git-cmd code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--sl-hover-soft);
+  font-family: var(--sl-mono);
+}
+.sl-layer .sl-git-summary {
+  flex: none;
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid var(--sl-border, #e3e3e3);
+}
+.sl-layer .sl-git-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.sl-layer .sl-git-hash {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--sl-accent-weak);
+  color: var(--sl-accent);
+  font-family: var(--sl-mono);
+  font-size: 11px;
+}
+.sl-layer .sl-git-subject {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sl-text);
+}
+.sl-layer .sl-git-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 5px;
+  color: var(--sl-text-3);
+  font-size: 11.5px;
+}
+.sl-layer .sl-git-badge {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--sl-hover-soft);
+  color: var(--sl-text-2);
+  font-size: 10.5px;
+}
+.sl-layer .sl-git-badge.warn { background: var(--sl-cond-bg); color: var(--sl-cond-fg); }
+.sl-layer .sl-git-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.sl-layer .sl-git-diff {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 0 10px;
+  font-family: var(--sl-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.sl-layer .sl-git-hunk {
+  padding: 3px 12px;
+  color: var(--sl-text-3);
+  background: var(--sl-hover-soft);
+  font-size: 10.5px;
+}
+.sl-layer .sl-git-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px minmax(0, 1fr);
+  gap: 0 8px;
+  padding: 0 12px;
+  white-space: pre;
+}
+.sl-layer .sl-git-row.add { background: rgba(88, 190, 120, .10); }
+.sl-layer .sl-git-row.del { background: rgba(214, 158, 0, .08); }
+.sl-layer .sl-git-row.target {
+  background: rgba(255, 214, 102, .30);
+  box-shadow: inset 3px 0 0 var(--sl-jump-edge, rgba(214, 158, 0, .9));
+}
+.sl-layer .sl-git-no {
+  text-align: right;
+  color: var(--sl-text-3);
+  opacity: .75;
+  user-select: none;
+}
+.sl-layer .sl-git-code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sl-layer .sl-git-row.del .sl-git-code.old { opacity: .75; }
+.sl-layer .sl-git-stats {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--sl-border, #e3e3e3);
+  color: var(--sl-text-3);
+  font-size: 11.5px;
+}
+.sl-layer .sl-git-later { display: inline-flex; align-items: center; gap: 6px; }
+.sl-layer .sl-git-later-one {
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--sl-hover-soft);
+  color: var(--sl-accent);
+  font-family: var(--sl-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.sl-layer .sl-git-later-one:hover { background: var(--sl-accent-weak); }
+
+/* ---- 结构化 diff（1.5.130）：统一 patch + 按文件对比 ---- */
+.sl-layer .sl-git-content { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.sl-layer .sl-git-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.sl-layer .sl-git-diff.unified { flex: none; overflow: visible; }
+.sl-layer .sl-git-diff.split { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.sl-layer .sl-git-diff.unified .sl-git-row { grid-template-columns: 44px 44px minmax(0, 1fr); }
+.sl-layer .sl-git-diff.split .sl-git-row { grid-template-columns: 44px minmax(0, 1fr) 44px minmax(0, 1fr); }
+.sl-layer .sl-git-file { border-bottom: 1px solid var(--sl-border, #e3e3e3); }
+.sl-layer .sl-git-filehead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  background: var(--sl-pane-bg, #f6f6f6);
+  font-size: 11.5px;
+  user-select: none;
+}
+.sl-layer .sl-git-filehead:hover { background: var(--sl-hover-soft); }
+.sl-layer .sl-git-caret { flex: none; color: var(--sl-text-3); font-family: var(--sl-mono); }
+.sl-layer .sl-git-fname { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sl-layer .sl-git-fstat { flex: none; color: var(--sl-text-3); font-size: 10.5px; }
+.sl-layer .sl-git-compare { display: flex; flex: 1 1 auto; min-height: 0; }
+.sl-layer .sl-git-files {
+  flex: none;
+  width: 240px;
+  overflow: auto;
+  border-right: 1px solid var(--sl-border, #e3e3e3);
+  padding: 4px;
+}
+.sl-layer .sl-git-filepick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sl-text-2);
+  font-family: var(--sl-mono);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.sl-layer .sl-git-filepick:hover { background: var(--sl-hover-soft); }
+.sl-layer .sl-git-filepick.active { background: var(--sl-accent-weak); color: var(--sl-accent); }
+.sl-layer .sl-git-more {
+  width: 100%;
+  margin-top: 4px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--sl-hover-soft);
+  color: var(--sl-accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+.sl-layer .sl-git-hash { border: 0; cursor: pointer; }
+.sl-layer .sl-git-hash:hover { filter: brightness(.96); }
+.sl-layer .sl-git-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, var(--sl-border-strong, #c9d3df) 50%);
+}
+
+.sl-layer .sl-git-msg {
+  max-height: 120px;
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  overflow: auto;
+  border-radius: 5px;
+  background: var(--sl-hover-soft);
+  color: var(--sl-text-2);
+  font-family: var(--sl-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+/* GitHub 风格 diff 配色（1.5.132） */
+.sl-layer .sl-git-row.add { background: var(--sl-git-add-bg, #e6ffec); }
+.sl-layer .sl-git-row.del { background: var(--sl-git-del-bg, #ffebe9); }
+.sl-layer .sl-git-row.add .sl-git-no { background: var(--sl-git-add-num, #ccffd8); }
+.sl-layer .sl-git-row.del .sl-git-no { background: var(--sl-git-del-num, #ffd7d5); }
+.sl-layer .sl-git-row.target {
+  background: rgba(255, 214, 102, .34);
+  box-shadow: inset 3px 0 0 var(--sl-jump-edge, rgba(214, 158, 0, .9));
+}
+.sl-layer .sl-git-hunk {
+  background: var(--sl-git-hunk-bg, #f6f8fa);
+  color: var(--sl-git-hunk-fg, #57606a);
+}
+.sl-layer .sl-git-sign {
+  color: var(--sl-text-3);
+  font-weight: 700;
+  text-align: center;
+  user-select: none;
+}
+.sl-layer .sl-git-row.add .sl-git-sign { color: #1a7f37; }
+.sl-layer .sl-git-row.del .sl-git-sign { color: #cf222e; }
+.sl-layer .sl-git-diff.unified .sl-git-row { grid-template-columns: 44px 44px 14px minmax(0, 1fr); }
+.sl-layer .sl-git-diff.split .sl-git-row { grid-template-columns: 44px 14px minmax(0, 1fr) 44px 14px minmax(0, 1fr); }
+.sl-layer .sl-git-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 6px;
+  color: var(--sl-text-2);
+  font-size: 11.5px;
+}
+.sl-layer .sl-git-fields b { color: var(--sl-text-3); font-weight: 600; margin-right: 4px; }
+
+.sl-layer .sl-git-toolbar {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--sl-border, #e3e3e3);
+}
+.sl-layer .sl-git-commitmsg {
+  padding: 8px 14px 10px;
+  border-bottom: 1px dashed var(--sl-border, #e3e3e3);
+  color: var(--sl-text-2);
+  font-family: var(--sl-mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+.sl-layer .sl-git-commitbody {
+  margin: 6px 0 0;
+  padding-left: 12px;
+  color: var(--sl-text);
+  font-family: var(--sl-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+}
+.sl-layer .sl-git-hash.inline {
+  padding: 0 4px;
+  background: transparent;
+  font-size: 11.5px;
+}
+.sl-layer .sl-git-body .sl-git-diff.split { flex: none; overflow: visible; }
+
+.sl-layer .sl-git-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.sl-layer .sl-git-side {
+  flex: none;
+  width: 270px;
+  min-width: 200px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-right: 1px solid var(--sl-border, #e3e3e3);
+}
+.sl-layer .sl-git-side .sl-git-commitmsg {
+  padding: 0 0 10px;
+  border-bottom: 0;
+}
+.sl-layer .sl-git-side-actions { margin-top: 10px; }
+.sl-layer .sl-git-side .sl-git-files {
+  width: auto;
+  padding: 0;
+  border-right: 0;
+}
+.sl-layer .sl-git-mainbody {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.sl-layer .sl-git-mainbody .sl-git-filehead { cursor: pointer; }
+
+.sl-layer .sl-git-divider {
+  flex: none;
+  width: 6px;
+  cursor: col-resize;
+  background: transparent;
+}
+.sl-layer .sl-git-divider:hover { background: var(--sl-accent-weak); }
+.sl-layer .sl-git-menu {
+  position: absolute;
+  z-index: 6;
+  min-width: 150px;
+  padding: 4px;
+  border: 1px solid var(--sl-border-strong, #c9d3df);
+  border-radius: 6px;
+  background: var(--sl-surface, #fff);
+  box-shadow: var(--sl-shadow, 0 6px 18px rgba(0, 0, 0, .18));
+}
+.sl-layer .sl-git-menu button {
+  display: block;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--sl-text-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.sl-layer .sl-git-menu button:hover { background: var(--sl-hover-soft); color: var(--sl-text); }
+.sl-layer .sl-git-commitstat { margin-top: 6px; color: var(--sl-text-3); font-size: 11px; }
+
+.sl-layer .sl-git-win .sl-btn:not(.primary) {
+  color: var(--sl-text-2);
+  border-color: var(--sl-border-strong, #c9d3df);
+  background: var(--sl-surface, #fff);
+}
+.sl-layer .sl-git-win .sl-btn:not(.primary):hover:not(:disabled) {
+  background: var(--sl-hover-soft);
+  color: var(--sl-text);
+}
+.sl-layer .sl-git-win .sl-btn.primary {
+  background: var(--sl-accent);
+  border-color: var(--sl-accent);
+  color: #fff;
+}
+.sl-layer .sl-git-win .sl-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sl-accent) 86%, #000);
+  color: #fff;
+  filter: none;
+}
+.sl-layer .sl-git-note {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--sl-cond-bg, rgba(255, 200, 90, .14));
+  color: var(--sl-cond-fg, #8a6410);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.sl-layer .sl-ai-zone.sl-ai-float {
+  position: fixed;
+  z-index: 90;
+  box-shadow: var(--sl-shadow, 0 10px 26px rgba(0, 0, 0, .18));
+}
+.sl-layer .sl-ai-float .sl-ai-zone-input {
+  min-height: 28px;
+  max-height: 160px;
+  resize: none;
+  overflow-y: auto;
+}
+.sl-layer .sl-ai-ask { width: min(560px, 92vw); }
+.sl-layer .sl-ai-ask-input {
+  width: 100%;
+  min-height: 100px;
+  max-height: 220px;
+  resize: vertical;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--sl-border, #d0d0d0);
+  border-radius: 6px;
+  background: var(--sl-surface, #fff);
+  color: var(--sl-text);
+  font-family: var(--sl-mono);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.sl-layer .sl-ctx-item.accent { color: var(--sl-accent); font-weight: 600; }
+.sl-layer .sl-ctx-item.accent:hover:not(:disabled) { background: var(--sl-accent-weak); }
+.sl-layer .sl-ai-zone.sl-ai-float { border-radius: 3px; }
+.sl-layer .sl-ai-float .sl-ai-zone-input {
+  font-size: 13px;
+  line-height: 1.55;
+}
+.sl-layer .sl-ai-float .sl-ai-zone-tag { font-size: 12px; }
+.sl-layer .sl-ai-zone .sl-btn.primary {
+  background: var(--sl-accent);
+  border-color: var(--sl-accent);
+  color: #fff;
+}
+.sl-layer .sl-ai-zone .sl-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sl-accent) 86%, #000);
+  color: #fff;
+  filter: none;
+}
+
+.sl-layer .sl-ai-zone.sl-ai-float { border-radius: 0; }
+.sl-layer .sl-ai-float .sl-ai-zone-input { border-radius: 0; }
+
+.sl-layer .sl-ai-zone.sl-ai-inline {
+  border-radius: 0;
+  padding: 4px 8px;
+  gap: 4px;
+  box-shadow: none;
+  border: 1px solid var(--sl-border-strong, #c9d3df);
+  border-left: 3px solid var(--sl-accent, #005fb8);
+}
+.sl-layer .sl-ai-inline .sl-ai-zone-inline { gap: 6px; }
+.sl-layer .sl-ai-inline .sl-ai-zone-input {
+  min-height: 24px;
+  padding: 3px 6px;
+  border-radius: 0;
+}
+.sl-layer .sl-ai-inline .sl-btn { height: 26px; padding: 0 8px; font-size: 12px; }
+
+.monaco-editor .sl-ins-temp {
+  background: rgba(88, 190, 120, .18);
+  box-shadow: inset 3px 0 0 rgba(52, 168, 83, .85);
+}
+
+.sl-layer .sl-ai-zone-waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  font-size: 12px;
+  color: var(--sl-text-2);
+}
+.sl-layer .sl-ai-spin {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--sl-border, #d0d0d0);
+  border-top-color: var(--sl-accent, #005fb8);
+  border-radius: 50%;
+  animation: sl-ai-spin .8s linear infinite;
+}
+.sl-layer .sl-ai-wait {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes sl-ai-spin { to { transform: rotate(360deg); } }
+
+.sl-layer .sl-ai-zone.sl-ai-waiting {
+  padding: 0 10px;
+  min-height: 0;
+  justify-content: center;
+  border-radius: 0;
+  border: 1px solid var(--sl-border-strong, #c9d3df);
+  border-left: 3px solid var(--sl-accent, #005fb8);
+  background: var(--sl-surface-2, #f7f9fc);
+  box-shadow: none;
+}
+.sl-layer .sl-ai-waiting .sl-ai-zone-waiting { font-size: 11.5px; gap: 6px; }
+.sl-layer .sl-ai-waiting .sl-ai-spin { width: 10px; height: 10px; border-width: 1.5px; }
+.sl-layer .sl-ai-waiting .sl-btn { height: 22px; padding: 0 6px; font-size: 11px; }
+
+.sl-layer .sl-goto { width: min(320px, 90vw); }
+.sl-layer .sl-goto-input {
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--sl-border, #d0d0d0);
+  border-radius: 4px;
+  background: var(--sl-surface, #fff);
+  color: var(--sl-text);
+  font-family: var(--sl-mono);
+  font-size: 14px;
+}

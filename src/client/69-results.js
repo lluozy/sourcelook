@@ -134,6 +134,45 @@
       return groups;
     }
 
+    /* 引用卡是「本文件 grep」：同一行出现两次只留一行（行号一样，重复没有意义）。 */
+    function dedupeRefLines(items) {
+      const kept = [];
+      const seen = new Set();
+      for (const item of items || []) {
+        if (!item) continue;
+        const key = [item.file || '', item.line || 0].join('\u0000');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        kept.push(item);
+      }
+      return kept;
+    }
+
+    /* 同一处声明只显示一行（索引里匿名 union 的成员会重复一份，见
+       RECOMPILE-TODO.md）；成员优先。 */
+    function dedupeDefItems(items) {
+      const kept = [];
+      const byPlace = new Map();
+      for (const item of items || []) {
+        if (!item) continue;
+        const key = [item.file || '', item.line || 0, item.parent || '', item.name || ''].join('\u0000');
+        const prev = byPlace.get(key);
+        if (prev === undefined) {
+          byPlace.set(key, item);
+          kept.push(item);
+          continue;
+        }
+        const prevKind = String(prev.kind || prev.symKind || '').toLowerCase();
+        const nextKind = String(item.kind || item.symKind || '').toLowerCase();
+        if (prevKind !== 'member' && nextKind === 'member') {
+          const at = kept.indexOf(prev);
+          if (at >= 0) kept[at] = item;
+          byPlace.set(key, item);
+        }
+      }
+      return kept;
+    }
+
     const readContextCols = () => {
       try {
         const parsed = JSON.parse(window.localStorage.getItem(CONTEXT_COLS_KEY) || 'null');
@@ -240,13 +279,11 @@
         }, rows);
       }
 
-      const openAtPointer = (event) => {
+      const openAtPointer = () => {
         if (!preview?.file || typeof onOpen !== 'function') return;
-        const pane = paneRef.current;
-        if (!pane) return;
-        const rect = pane.getBoundingClientRect();
-        const lineAt = Math.max(1, Math.floor((event.clientY - rect.top + pane.scrollTop) / CW_LINE_H) + 1);
-        onOpen({ file: preview.file, line: lineAt });
+        /* 双击代码区的任何位置都回到「这一屏正在看的那个词」：主窗口的当前行
+           就是它的定义行，并临时高亮它（用户 2026-12-03）。 */
+        onOpen({ file: preview.file, line: current, column: 0, word });
       };
       return h('div', {
         className: 'sl-cw-card sl-cw-right',
@@ -282,7 +319,6 @@
       const [rightFrac, setRightFrac] = useState(initialCols.right);
       const [fileTexts, setFileTexts] = useState({});
       const [openDefs, setOpenDefs] = useState(() => new Set());
-      const [openRefs, setOpenRefs] = useState(() => new Set());
       const settingsTimerRef = useRef(0);
       const pendingRef = useRef(new Set());
 
@@ -359,15 +395,31 @@
           .finally(() => { pendingRef.current.delete(rel); });
       }, [sessionId]);
 
+      /* 点击成员归属（`∈ struct foo`）：按名字查一次定义，跳到结构体声明处。 */
+      const openOwner = useCallback(async (owner, file) => {
+        const name = String(owner || '').trim();
+        if (name === '') return;
+        try {
+          const data = await api(
+            `/definition?name=${encodeURIComponent(name)}&path=${encodeURIComponent(String(file || ''))}&line=0&column=0`,
+            undefined,
+            sessionId,
+          );
+          const hit = Array.isArray(data?.definitions) ? data.definitions.find((one) => one && one.file) : null;
+          if (hit) onOpen({ file: hit.file, line: hit.line || 1 });
+        } catch {
+          /* 查不到就保持原样，不弹错 */
+        }
+      }, [sessionId, onOpen]);
+
       const items = results?.items || [];
       const refs = results?.refs || [];
-      const defGroups = useMemo(() => groupByFile(items), [items]);
-      const refGroups = useMemo(() => groupByFile(refs), [refs]);
+      const defGroups = useMemo(() => groupByFile(dedupeDefItems(items)), [items]);
 
       useEffect(() => {
         setOpenDefs(new Set(defGroups.length > 0 ? [defGroups[0].file] : []));
-        setOpenRefs(new Set());
         if (defGroups.length > 0) ensureFile(defGroups[0].file);
+        if (refs.length > 0 && refs[0] && refs[0].file) ensureFile(refs[0].file);
         /* 其余文件在展开分组时按需加载，避免一打开就缓存上百个全文。 */
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [results, ensureFile]);
@@ -434,13 +486,29 @@
 
       const defGroup = (group) => {
         const open = openDefs.has(group.file);
-        const first = group.items[0];
-        const cond = first?.config ? String(first.config) : '';
-        const isDeclaration = first?.prototype === true;
-        const buildLive = first?.live === false;
-        const headTitle = `${definitionLabel(first)}${isDeclaration ? '（声明）' : ''}：${group.file}:${first?.line ?? 1}`
-          + (buildLive ? '　当前配置不编译' : '')
-          + (cond ? `　条件 ${cond}` : '')
+        const rows = group.items;
+        const first = rows[0];
+        /* 视图统一：标题固定「种类 名字：文件:第一处行号」，成员的结构体
+           显示在每一行末尾（`[struct foo]`），不做"只有一个/有多个"的分支。
+           条件编译仍只在能区分候选、或当前配置不编译时才提。 */
+        const configs = [];
+        const variants = [];
+        for (const item of rows) {
+          const config = String(item?.config || '').trim();
+          if (config !== '' && configs.indexOf(config) < 0) configs.push(config);
+          /* 「无条件」也算一种条件形态：一个候选有 #ifdef、另一个没有时，
+             条件就是在解释它们为什么同时存在。 */
+          if (variants.indexOf(config) < 0) variants.push(config);
+        }
+        const liveDead = rows.some((item) => item?.live === false);
+        const showCond = liveDead || variants.length > 1;
+        const label = definitionLabel(first);
+        const headName = `${label} ${hitWord}`.trim();
+        const headWhere = `${group.file}:${first?.line ?? 1}`;
+        const headCond = showCond && configs.length > 0 ? `　条件 ${configs.join(' / ')}` : '';
+        const headTitle = `${headName}：${headWhere}`
+          + (liveDead ? '　含当前配置不编译的定义' : '')
+          + headCond
           + `；点标题跳到 ${group.file}:${first?.line ?? 1}，点行首方括号展开/折叠本文件的定义行`;
         return h('div', { key: group.file, className: `cw-local${open ? ' open' : ''}` },
           h('div', {
@@ -458,63 +526,62 @@
             },
           },
           h('span', { className: 'cw-local-caret' }, open ? '[-]' : '[+]'),
-          h('span', { className: 'cw-local-title' }, `${definitionLabel(first)}：${group.file}:${first?.line ?? 1}`),
-          cond !== '' ? h('span', { className: 'cw-cond', title: `这一处受条件编译控制：${cond}` }, cond) : null,
+          h('span', { className: 'cw-local-title' }, `${headName}：${headWhere}`),
+          showCond && configs.length > 0
+            ? h('span', { className: 'cw-cond', title: `候选定义受这些条件控制：${configs.join(' / ')}` }, configs.join(' / '))
+            : null,
           ),
-          open ? h('div', { className: 'cw-local-body' }, group.items.map((item, index) => h('div', {
-            key: `${item.file}:${item.line}:${index}`,
-            className: `cw-local-row is-def${item.live === false ? ' dead' : ''}`,
-            title: `${item.file}:${item.line}${item.prototype === true ? '  声明' : ''}${item.config ? `  条件 ${item.config}` : ''}${item.live === false ? '  当前配置不编译' : ''}`,
-            onClick: () => onPreview(item),
-            onDoubleClick: () => onOpen(item),
-          },
-          h('span', { className: 'cw-local-at' }, `${item.line}:`),
-          h('span', { className: 'cw-local-code' }, highlightC(lineText(item.file, item.line) || ' ', hitWord)),
-          item.config ? h('span', { className: 'cw-cond', title: `这一行受条件编译控制：${item.config}` }, String(item.config).slice(0, 16)) : null,
-          ))) : null,
+          open ? h('div', { className: 'cw-local-body' }, rows.map((item) => {
+            const kind = String(item?.kind || '').toLowerCase();
+            const owner = kind === 'member' ? String(item?.parent || '').trim() : '';
+            const ownerKind = owner === '' ? '' : String(item?.parentKind || '').trim();
+            const ownerText = owner === '' ? '' : `[${ownerKind === 'typedef' || ownerKind === '' ? owner : `${ownerKind} ${owner}`}]`;
+            const config = showCond ? String(item?.config || '').trim() : '';
+            return h('div', {
+              key: `${item.file}:${item.line}:${owner}`,
+              className: `cw-local-row is-def${item.live === false ? ' dead' : ''}`,
+              title: `${item.file}:${item.line}${item.prototype === true ? '  声明' : ''}${config ? `  条件 ${config}` : ''}${item.live === false ? '  当前配置不编译' : ''}`,
+              onClick: () => onPreview(item),
+              onDoubleClick: () => onOpen(item),
+            },
+            h('span', { className: 'cw-local-at' }, `${item.line}:`),
+            h('span', { className: 'cw-local-code' }, highlightC(lineText(item.file, item.line) || ' ', hitWord)),
+            ownerText !== ''
+              ? h('span', {
+                className: 'cw-owner',
+                title: `跳到 ${ownerKind === 'typedef' || ownerKind === '' ? '' : ownerKind + ' '}${owner} 的定义`,
+                onClick: (event) => {
+                  event.stopPropagation();
+                  void openOwner(owner, item.file);
+                },
+              }, ownerText)
+              : null,
+            config !== '' ? h('span', { className: 'cw-cond', title: `这一项受条件编译控制：${config}` }, config) : null,
+            );
+          })) : null,
         );
       };
 
-      const refGroup = (group) => {
-        const open = openRefs.has(group.file);
-        return h('div', { key: group.file, className: `cw-local is-file${open ? ' open' : ''}` },
-          h('div', {
-            className: 'cw-local-head',
-            title: group.file,
-            onClick: () => {
-              setOpenRefs((previous) => {
-                const next = new Set(previous);
-                if (next.has(group.file)) next.delete(group.file);
-                else next.add(group.file);
-                return next;
-              });
-              ensureFile(group.file);
-            },
-          },
-          h('span', { className: 'cw-local-caret' }, open ? '[-]' : '[+]'),
-          h('span', { className: 'cw-local-title' }, group.file),
-          h('span', { className: 'cw-local-count' }, `(${group.items.length})`),
-          ),
-          open ? h('div', { className: 'cw-local-body' }, group.items.map((item, index) => h('div', {
-            key: `${item.line}:${index}`,
-            className: `cw-local-row${item.live === false ? ' dead' : ''}`,
-            title: `${item.file}:${item.line}${item.fn ? `  ${item.fn}()` : ''}`,
-            onClick: () => onPreview(item),
-            onDoubleClick: () => onOpen(item),
-          },
-          h('span', { className: 'cw-local-at' }, `${item.line}:`),
-          h('span', { className: 'cw-local-code' }, highlightC(lineText(item.file, item.line) || (item.fn ? `${item.fn}()` : ' '), hitWord)),
-          ))) : null,
-        );
-      };
+      /* 引用卡直接平铺：行号 + 代码（关键字高亮），不再按文件折叠。 */
+      const refRow = (item, index) => h('div', {
+        key: `${item.line}:${item.column || 0}:${index}`,
+        className: `cw-local-row${item.live === false ? ' dead' : ''}`,
+        title: `${item.file}:${item.line}${item.fn ? `  ${item.fn}()` : ''}`,
+        onClick: () => onPreview(item),
+        onDoubleClick: () => onOpen(item),
+      },
+      h('span', { className: 'cw-local-at' }, `${item.line}:`),
+      h('span', { className: 'cw-local-code' }, highlightC(lineText(item.file, item.line) || (item.fn ? `${item.fn}()` : ' '), hitWord)),
+      );
 
       const defsBody = defGroups.length === 0
         ? null
         : h('div', { className: 'cw-refs' }, defGroups.map(defGroup));
 
-      const refsBody = refGroups.length === 0
+      const refRows = dedupeRefLines(refs);
+      const refsBody = refRows.length === 0
         ? null
-        : h('div', { className: 'cw-refs cw-refs-col' }, refGroups.map(refGroup));
+        : h('div', { className: 'cw-refs cw-refs-col' }, refRows.map(refRow));
 
       const note = typeof results?.note === 'string' && results.note !== ''
         ? h('div', { className: 'cw-state' }, results.note)

@@ -85,6 +85,9 @@ function createMonacoAdapter(options) {
   let transientCollection = null;
   let aiCollection = null;
   let synCollection = null;
+  let jumpLineCollection = null;
+  let insertedFlashCollection = null;
+  let jumpWordCollection = null;
   let emphRetryModel = null;
   let emphRetryTimer = 0;
   let emphAt = 0;
@@ -159,12 +162,18 @@ function createMonacoAdapter(options) {
         emit('selection', adapter.getSelection());
       });
       editor.onDidChangeModelContent(() => emit('change'));
+      /* 用户一动（点编辑器 / 按键），跳转落点的临时高亮就退场。 */
+      editor.onKeyDown(() => { adapter.clearJumpFlash(); adapter.clearInsertedFlash(); });
+      /* 换模型（切文件）时旧文件的临时高亮不能跟着跑过去。 */
+      editor.onDidChangeModel(() => { adapter.clearJumpFlash(); adapter.clearInsertedFlash(); });
 
       /* Ctrl+click jumps to the definition (SPEC D7).
        * Double click must NOT jump: selecting a word with it is how the user
        * asks "what can I do with this?", and swallowing it moved the caret to
        * the top of the definition line instead of leaving the word selected. */
       editor.onMouseDown((e) => {
+        adapter.clearJumpFlash();
+        adapter.clearInsertedFlash();
         const be = e.event && e.event.browserEvent;
         if (!be) return;
         const pos = e.target && e.target.position;
@@ -575,7 +584,7 @@ function createMonacoAdapter(options) {
     },
     transientHighlight(ranges) {
       if (!editor) return;
-      const cls = registry.className({ backgroundColor: 'rgba(88, 190, 120, .26)' });
+      const cls = registry.className({ backgroundColor: 'rgba(255, 214, 102, .45)' });
       const decos = (ranges || []).map((r) => ({
         range: toRange(r),
         options: { inlineClassName: cls }
@@ -583,6 +592,79 @@ function createMonacoAdapter(options) {
       if (!transientCollection) transientCollection = editor.createDecorationsCollection(decos);
       else transientCollection.set(decos);
     },
+    /* ---- 跳转落点临时高亮（2026-12-03）
+     *
+     * 从结果窗 / 符号列表跳到主窗口时，当前行先亮一下"更显眼"的样式并标出
+     * 关键字；用户下一次点击或按键就恢复成主题默认的当前行。
+     * 与 transientHighlight（单击选词，绿色、全文同名）互不影响：那是"看这个
+     * 词在哪里出现过"，这是"你刚跳到这一行"。 */
+    flashJump(line, column, word) {
+      if (!editor) return;
+      const model = editor.getModel();
+      if (!model) return;
+      const count = model.getLineCount();
+      const lineNo = Math.max(1, Math.min(count, Math.round(Number(line) || 1)));
+      const text = String(word || '').trim();
+      let start = Number(column) > 0 ? Math.round(Number(column)) : 0;
+      let end = start;
+      if (start) {
+        const w = model.getWordAtPosition({ lineNumber: lineNo, column: start });
+        if (w && w.word) { start = w.startColumn; end = w.endColumn; }
+        else if (text !== '') end = start + text.length;
+      } else if (text !== '') {
+        /* 没有列号（定义符号没有列）：按整词找这一行里的第一处。 */
+        const lineText = model.getLineContent(lineNo);
+        const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        let m = null;
+        try { m = new RegExp('\\b' + escaped + '\\b').exec(lineText); } catch { m = null; }
+        if (m) { start = m.index + 1; end = start + m[0].length; }
+      }
+      const lineDecos = [{
+        range: new monaco.Range(lineNo, 1, lineNo, 1),
+        options: { isWholeLine: true, className: 'sl-jump-line' }
+      }];
+      if (jumpLineCollection) jumpLineCollection.set(lineDecos);
+      else jumpLineCollection = editor.createDecorationsCollection(lineDecos);
+      if (start > 0 && end > start) {
+        const wordDecos = [{
+          range: new monaco.Range(lineNo, start, lineNo, end),
+          options: { inlineClassName: 'sl-jump-word' }
+        }];
+        if (jumpWordCollection) jumpWordCollection.set(wordDecos);
+        else jumpWordCollection = editor.createDecorationsCollection(wordDecos);
+      } else if (jumpWordCollection) {
+        jumpWordCollection.clear();
+      }
+      editor.setPosition({ lineNumber: lineNo, column: start > 0 ? start : 1 });
+      editor.revealLineInCenter(lineNo);
+    },
+
+    /* AI 插入后的临时底色：下一次点击/按键/切换模型就消失，保存与否由用户决定。 */
+    flashInserted(startLine, lineCount) {
+      if (!editor || !startLine || lineCount <= 0) return;
+      const decos = [];
+      for (let i = 0; i < lineCount; i++) {
+        decos.push({
+          range: new monaco.Range(startLine + i, 1, startLine + i, 1),
+          options: { isWholeLine: true, className: "sl-ins-temp" }
+        });
+      }
+      if (!insertedFlashCollection) insertedFlashCollection = editor.createDecorationsCollection(decos);
+      else insertedFlashCollection.set(decos);
+    },
+
+    clearInsertedFlash() {
+      if (insertedFlashCollection) insertedFlashCollection.clear();
+      insertedFlashCollection = null;
+    },
+
+    clearJumpFlash() {
+      if (jumpLineCollection) jumpLineCollection.clear();
+      if (jumpWordCollection) jumpWordCollection.clear();
+      jumpLineCollection = null;
+      jumpWordCollection = null;
+    },
+
     highlightMatches(ranges) {
       if (!editor) return;
       const cls = registry.className({ backgroundColor: 'rgba(255, 196, 0, 0.45)' });

@@ -30,6 +30,7 @@ const parts = [
   '68-global.js',
   '68-outline.js',
   '69-results.js',
+  '69b-git.js',
   '70-semantic.js',
   '80-app.js',
   '85-boundary.js',

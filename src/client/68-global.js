@@ -180,7 +180,7 @@
                   if (group.items.length > 1) toggleGroup(group.key);
                   onPreview?.({ name: group.name, file: group.items[0].file, line: group.items[0].line, kind: group.kind });
                 },
-                onDoubleClick: () => onOpen(group.items[0].file, group.items[0].line),
+                onDoubleClick: () => onOpen(group.items[0].file, group.items[0].line, group.name),
               },
               group.items.length > 1
                 ? h('span', {
@@ -201,7 +201,7 @@
                 className: 'sl-glb-row sl-glb-def',
                 title: `${item.file}:${item.line}\n单击预览，双击打开`,
                 onClick: () => onPreview?.({ name: group.name, file: item.file, line: item.line, kind: group.kind }),
-                onDoubleClick: () => onOpen(item.file, item.line),
+                onDoubleClick: () => onOpen(item.file, item.line, group.name),
               },
               h('span', { className: 'sl-glb-file' }, item.file || ''),
               h('span', { className: 'sl-glb-at' }, String(item.line)),
@@ -245,7 +245,7 @@
                   event.preventDefault();
                   if (mode === 'symbols' && groups.length > 0) {
                     const hit = groups[0].items[0];
-                    onOpen(hit.file, hit.line);
+                    onOpen(hit.file, hit.line, groups[0].name);
                   } else if (mode === 'files' && files.length > 0) {
                     onOpen(files[0].rel, 1);
                   }
