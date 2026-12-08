@@ -45,7 +45,7 @@ jobs:
           PKG="SourceLook-$VER"
           mkdir -p "dist/$PKG"
           cp index.js client.js icon.svg cordis.patch.yml package.json LICENSE NOTICE README.md "dist/$PKG/"
-          cp -r host renderer-lib vendor locale "dist/$PKG/"
+          cp -r host renderer-lib vendor locale docs "dist/$PKG/"
           cd dist
           # runner 上没有 zip 命令，用 python3 的 zipfile（Ubuntu 必带）。
           python3 -m zipfile -c "$PKG.zip" "$PKG"
