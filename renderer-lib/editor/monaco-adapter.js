@@ -486,7 +486,7 @@ function createMonacoAdapter(options) {
          打开时给 512KB 上限(一次性 ~100ms),编辑后的重算收紧到 160KB,
          否则在 300ms 的停顿点整篇重词法会有明显顿感。超限时**保留**已有
          装饰而不是清掉 —— 用户在大文件里打字不该看着颜色消失。 */
-      if (text.length > (afterEdit ? 160 * 1024 : 512 * 1024)) return 0;
+      if (text.length > (afterEdit ? 512 * 1024 : 1024 * 1024)) return 0;
       /* 连续敲字时每次停顿都重算没有意义,1s 内只做一次。 */
       if (afterEdit && Date.now() - emphAt < 1000) return 0;
       emphAt = Date.now();
@@ -584,7 +584,7 @@ function createMonacoAdapter(options) {
     },
     transientHighlight(ranges) {
       if (!editor) return;
-      const cls = registry.className({ backgroundColor: 'rgba(255, 214, 102, .45)' });
+      const cls = registry.className({ backgroundColor: 'rgba(255, 226, 70, .62)' });
       const decos = (ranges || []).map((r) => ({
         range: toRange(r),
         options: { inlineClassName: cls }

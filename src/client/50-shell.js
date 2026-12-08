@@ -202,7 +202,8 @@
 
     function clampDshWidth(value, viewportWidth) {
       const max = Math.max(320, Math.round(viewportWidth * 0.7));
-      const min = Math.min(360, max);
+      /* 规则：DSH 面板最小占整个窗口的 1/3。 */
+      const min = Math.min(Math.round(viewportWidth / 3), max);
       return Math.round(Math.min(max, Math.max(min, Number(value) || 0)));
     }
 

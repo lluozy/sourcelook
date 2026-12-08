@@ -89,6 +89,7 @@
       return h('aside', {
         ref: paneRef,
         className: 'sl-sym-pane',
+        'data-wm': '符号窗',
         style: { width: `${width}px` },
         'aria-label': 'symbols',
       },

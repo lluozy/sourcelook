@@ -27,6 +27,9 @@
       const [error, setError] = useState(null);
       const [openNames, setOpenNames] = useState(() => new Set());
       const [selectedFile, setSelectedFile] = useState('');
+      const bodyRef = useRef(null);
+      const moreRef = useRef(null);
+      const loadingMoreRef = useRef(false);
 
       useEffect(() => {
         if (collapsed || mode === 'tree') return undefined;
@@ -77,9 +80,10 @@
       }, [collapsed, mode, filter, sessionId]);
 
       const loadMore = useCallback(async () => {
-        if (collapsed || mode === 'tree' || loading || loadingMore || !more) return;
+        if (collapsed || mode === 'tree' || loading || loadingMore || loadingMoreRef.current || !more) return;
         const start = mode === 'symbols' ? symbols.length : files.length;
         if (start === 0) return;
+        loadingMoreRef.current = true;
         setLoadingMore(true);
         try {
           let data;
@@ -102,6 +106,7 @@
         } catch {
           /* transient: the next scroll retries */
         } finally {
+          loadingMoreRef.current = false;
           setLoadingMore(false);
         }
       }, [collapsed, mode, loading, loadingMore, more, symbols.length, files.length, filter, sessionId]);
@@ -110,6 +115,18 @@
         const element = event.currentTarget;
         if (element.scrollHeight - element.scrollTop - element.clientHeight <= 160) void loadMore();
       };
+
+      useEffect(() => {
+        if (!more || loadingMore || loading) return undefined;
+        const root = bodyRef.current;
+        const sentinel = moreRef.current;
+        if (!root || !sentinel || typeof IntersectionObserver === 'undefined') return undefined;
+        const observer = new IntersectionObserver((entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+        }, { root, rootMargin: '0px 0px 160px 0px' });
+        observer.observe(sentinel);
+        return () => observer.disconnect();
+      }, [more, loadingMore, loading, loadMore]);
 
       const groups = useMemo(() => {
         const map = new Map();
@@ -148,7 +165,12 @@
       const moreFooter = loadingMore
         ? h('div', { className: 'sl-glb-state' }, '加载中…')
         : more
-          ? h('div', { className: 'sl-glb-state' }, '滚动到底继续加载')
+          ? h('button', {
+            ref: moreRef,
+            type: 'button',
+            className: 'sl-glb-state sl-glb-more',
+            onClick: () => { void loadMore(); },
+          }, '滚动到底继续加载，或点这里')
           : null;
 
       const body = (() => {
@@ -228,7 +250,7 @@
 
       if (collapsed) return null;
 
-      return h('aside', { className: 'sl-glb-pane', style: { width: `${width}px` }, 'aria-label': 'global symbols' },
+      return h('aside', { className: 'sl-glb-pane', style: { width: `${width}px` }, 'data-wm': '全局窗', 'aria-label': 'global symbols' },
         h('div', { className: 'sl-glb-head' },
           h('label', { className: 'sl-glb-field' },
             h('input', {
@@ -287,7 +309,7 @@
             }, h(Icon, { name: 'fold-right', size: 13 })),
           ),
         ),
-        h('div', { className: 'sl-glb-body' }, body),
+        h('div', { className: 'sl-glb-body', ref: bodyRef, onScroll: onListScroll }, body),
       );
     }
 

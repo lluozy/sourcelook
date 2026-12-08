@@ -12,11 +12,11 @@
       typedef: 'T',
       type: 'T',
       interface: 'T',
-      variable: 'v',
+      variable: 'g',
       constant: 'C',
       member: '.',
       field: '.',
-      parameter: 'p',
+      parameter: 'L',
       namespace: 'N',
       label: 'L',
       include: '#',
@@ -69,17 +69,15 @@
         ['circle', { cx: 4.2, cy: 4.7, r: 0.65, fill: 'currentColor', stroke: 'none' }],
       ],
       class: [['rect', { x: 2.3, y: 2.5, width: 7.4, height: 7, rx: 1.2 }], ['path', { d: 'M2.3 5.1h7.4' }]],
-      variable: [['path', { d: 'M2.9 4.3 6 8.1l3.1-3.8' }]],
-      local: [['path', { d: 'M3.3 3.7 8.7 8.3M8.7 3.7 3.3 8.3' }]],
       member: [
         ['circle', { cx: 3, cy: 6, r: 1.15, fill: 'currentColor', stroke: 'none' }],
         ['path', { d: 'M5.3 6h4' }],
       ],
-      parameter: [
-        ['path', { d: 'M2.3 6h4.1' }],
-        ['path', { d: 'M4.6 3.9 6.7 6l-2.1 2.1' }],
-        ['path', { d: 'M8.4 2.9v6.2' }],
-      ],
+      parameter: [[
+        'text',
+        { x: 5.4, y: 9.2, textAnchor: 'middle', fontSize: 9, fontFamily: "Consolas, 'Courier New', monospace", fontWeight: 700, fill: 'currentColor', stroke: 'none' },
+        'L',
+      ]],
       preproc: [['path', { d: 'M2.9 2.4v7.2' }], ['path', { d: 'M2.9 3.1h6l-1.7 2.1 1.7 2.1h-6' }]],
       comment: [['path', { d: 'M2.6 3h6.8v4.2H5.9L3.5 9.3V7.2H2.6z' }]],
       declaration: [['path', { d: 'M3 2.5h4.4L9.2 4.3v5.2H3z' }], ['path', { d: 'M7.2 2.5v2h2' }]],
@@ -108,6 +106,15 @@
     function SymbolBadge({ kind }) {
       const key = String(kind || 'unknown').toLowerCase();
       const family = symbolFamily(key);
+      /* 变量/局部/参数用可见的字母标：g = 全局/文件作用域，L = 局部/参数。 */
+      const glyph = key === 'variable' ? 'g' : (key === 'local' || key === 'parameter' ? 'L' : '');
+      if (glyph !== '') {
+        return h('span', {
+          className: `sl-kbadge k-${family} sl-kbadge-glyph`,
+          title: kind || '',
+          'aria-hidden': true,
+        }, glyph);
+      }
       const shapes = SYMBOL_SHAPES[key] || SYMBOL_SHAPES[SYMBOL_FAMILY_SHAPE[family]] || SYMBOL_SHAPES.other;
       return h('span', {
         className: `sl-kbadge k-${family}`,

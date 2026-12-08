@@ -186,7 +186,7 @@
       } catch {
         /* ignore */
       }
-      return { left: 1 / 3, right: 2 / 3 };
+      return { left: 0.38, right: 0.72 };
     };
     const writeContextCols = (left, right) => {
       try {
@@ -287,6 +287,7 @@
       };
       return h('div', {
         className: 'sl-cw-card sl-cw-right',
+        'data-wm': '上下文窗',
       },
       h('div', {
         className: 'sl-cw-path',
@@ -588,7 +589,7 @@
         : null;
 
       const codeBody = preview === null
-        ? h('div', { className: 'sl-cw-card sl-cw-right' })
+        ? h('div', { className: 'sl-cw-card sl-cw-right', 'data-wm': '上下文窗' })
         : h(ContextCodePane, {
           preview,
           line: previewLine,
@@ -622,7 +623,8 @@
       }, h(Icon, { name: 'chevron', size: 10 })),
       ),
       collapsed ? null : h('div', { className: 'sl-cw-body', style: bodyStyle },
-        h('div', { className: 'sl-cw-card' }, defsBody ?? note ?? h('div', { className: 'cw-state' }, '没有')),
+        h('div', { className: 'sl-cw-card', 'data-wm': '定义窗' },
+          h('div', { className: 'sl-cw-scroll' }, defsBody ?? note ?? h('div', { className: 'cw-state' }, '没有'))),
         h('div', {
           className: 'sl-cw-resizer',
           role: 'separator',
@@ -642,7 +644,8 @@
           onPointerDown: (event) => startColumnDrag('right', event),
           onDoubleClick: resetContextCols,
         }),
-        h('div', { className: 'sl-cw-card' }, refsBody),
+        h('div', { className: 'sl-cw-card', 'data-wm': '本地引用窗' },
+          h('div', { className: 'sl-cw-scroll' }, refsBody)),
       ),
       );
     }
@@ -966,29 +969,13 @@
       h('div', { className: 'sl-rw-head', onPointerDown: startDrag },
         h('span', { className: 'sl-rw-accent', 'aria-hidden': true }),
         h('div', { className: 'sl-rw-kindbox' },
-          h('button', {
+          RESULT_KIND_ORDER.map((kind) => h('button', {
+            key: kind,
             type: 'button',
-            className: 'sl-rw-kind',
-            title: '切换结果类型',
-            'aria-haspopup': 'menu',
-            'aria-expanded': kindOpen ? 'true' : 'false',
-            onClick: () => setKindOpen((value) => !value),
-          }, kindLabel),
-          kindOpen ? h('div', { className: 'sl-rw-kindmenu', role: 'menu' },
-            RESULT_KIND_ORDER.map((kind) => h('button', {
-              key: kind,
-              type: 'button',
-              role: 'menuitem',
-              className: `sl-rw-kinditem${win.kind === kind ? ' on' : ''}`,
-              onClick: () => {
-                setKindOpen(false);
-                onKind(kind);
-              },
-            },
-            h('span', { className: 'sl-rw-chk' }, win.kind === kind ? '✓' : ''),
-            h('span', null, RESULT_KIND_LABEL[kind]),
-            )),
-          ) : null,
+            className: `sl-rw-kind${win.kind === kind ? ' on' : ''}`,
+            title: RESULT_KIND_LABEL[kind],
+            onClick: () => onKind(kind),
+          }, RESULT_KIND_LABEL[kind])),
         ),
         h('input', {
           className: 'sl-rw-query',

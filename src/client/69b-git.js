@@ -218,7 +218,7 @@
               `${state.patch.stats.files} 个文件变更，+${state.patch.stats.insertions} −${state.patch.stats.deletions}`)
             : null,
           initialCommit
-            ? h('div', { className: 'sl-git-note' },
+            ? h('div', { className: 'sl-git-note new-file' },
               firstCommit
                 ? '这是仓库的首次提交（创建初始文件），diff 主要是整文件新增。'
                 : '这个文件由该提交首次创建，diff 主要是整文件新增。')
@@ -253,6 +253,19 @@
         if (file.binary === true) return h('div', { className: 'sl-git-state' }, '二进制文件，无法显示 diff。');
         if (fileLoading(file)) return h('div', { className: 'sl-git-state' }, '正在加载这个文件的 diff…');
         if (fileFailed(file)) return h('div', { className: 'sl-git-state' }, '取 diff 失败，点文件头重试。');
+        const rawDiff = state?.fileDiffs?.[file.path]?.raw;
+        if (typeof rawDiff === 'string' && rawDiff.trim() !== '') {
+          return h('pre', { className: 'sl-git-raw' },
+            rawDiff.split('\n').map((line, index) => {
+              let tone = 'ctx';
+              if (/^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename)/u.test(line)) tone = 'meta';
+              else if (line.startsWith('@@')) tone = 'hunk';
+              else if (line.startsWith('+')) tone = 'add';
+              else if (line.startsWith('-')) tone = 'del';
+              return h('div', { key: `raw-${index}`, className: `sl-git-raw-line ${tone}` }, line === '' ? ' ' : line);
+            }),
+          );
+        }
         const hunks = hunksOf(file);
         if (hunks.length === 0) {
           return h('div', { className: 'sl-git-state' },

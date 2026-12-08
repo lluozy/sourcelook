@@ -683,6 +683,7 @@ async function compareFile(projectRoot, rel, sha, file, line, hl) {
     cached = {
       path: hit.path || target,
       hunks: hit.hunks,
+      raw: raw.length > 2 * 1024 * 1024 ? raw.slice(0, 2 * 1024 * 1024) : raw,
       binary: hit.binary === true,
       truncated: parsed.truncated,
     };
@@ -699,6 +700,7 @@ async function compareFile(projectRoot, rel, sha, file, line, hl) {
     sha: resolved.sha,
     file: cached.path,
     hunks: cached.hunks,
+    raw: cached.raw,
     binary: cached.binary,
     truncated: cached.truncated,
     highlight,

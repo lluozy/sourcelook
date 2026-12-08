@@ -507,6 +507,7 @@
       const [editorMenu, setEditorMenu] = useState(null);
       const [aiAsk, setAiAsk] = useState(null);
       const [gotoLine, setGotoLine] = useState(null);
+      const [findPrompt, setFindPrompt] = useState(null);
       const gotoLineRef = useRef(null);
 
 
@@ -527,8 +528,9 @@
        * window floats above its right side. dshLeft is only used to place that
        * floating panel, its title-band controls and the resize grip. */
       const dshLeft = Math.max(0, viewportWidth - dshWidth);
-      const sidebarWidth = Math.max(180, Math.min(620, Math.round(viewportWidth * paneRatios.sidebar)));
-      const globalWidth = Math.max(220, Math.min(680, Math.round(viewportWidth * paneRatios.global)));
+      /* 两侧符号窗只长到够用就封顶，新增空间留给中间代码区。 */
+      const sidebarWidth = Math.max(200, Math.min(340, Math.round(viewportWidth * paneRatios.sidebar)));
+      const globalWidth = Math.max(240, Math.min(460, Math.round(viewportWidth * paneRatios.global)));
 
       const editorHostRef = useRef(null);
       const adapterRef = useRef(null);
@@ -1331,7 +1333,7 @@
           'sourcelook-dsh-third',
           'DSH 子窗口：三分之一宽度',
           '<span class="sl-dsh-size-glyph third"></span>',
-          () => setDshWidth(Math.max(320, Math.round(viewportWidth / 3))),
+          () => setDshWidth(clampDshWidth(Math.round(viewportWidth / 3), viewportWidth)),
         );
         return () => {
           hide.removeEventListener('click', onHide);
@@ -1926,6 +1928,7 @@
             const word = adapter.getWordAtCursor();
             if (word) void findReferencesRef.current?.(word);
           });
+          adapter.registerShortcut('Ctrl+G', () => { setGotoLine(''); });
           adapter.registerShortcut('Alt+G', () => {
             const pos = adapter.raw?.getPosition?.();
             void gitAtRef.current?.(pos?.lineNumber || 1);
@@ -2349,6 +2352,7 @@
               [file]: {
                 loading: false,
                 hunks: result && result.ok === true && Array.isArray(result.hunks) ? result.hunks : [],
+                raw: result && result.ok === true && typeof result.raw === 'string' ? result.raw : '',
                 error: result && result.ok === true ? null : (result?.reason || 'error'),
               },
             },
@@ -4009,6 +4013,22 @@ ${following.join('\n')}
 
 
 
+      /* Ctrl+G 走插件自己的跳转行弹窗（Monaco 精简包没有 gotoLine action）。 */
+      useEffect(() => {
+        const onKeyDown = (event) => {
+          if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+          if (event.key !== 'g' && event.key !== 'G') return;
+          const target = event.target;
+          const tag = target && target.tagName ? String(target.tagName).toLowerCase() : '';
+          if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setGotoLine('');
+        };
+        document.addEventListener('keydown', onKeyDown, true);
+        return () => document.removeEventListener('keydown', onKeyDown, true);
+      }, []);
+
       useEffect(() => () => closeAiEdit(), [closeAiEdit]);
       useEffect(() => { closeAiEdit(); }, [activePath, monacoReload, closeAiEdit]);
 
@@ -4927,8 +4947,43 @@ ${following.join('\n')}
         { sep: true },
         { label: '关闭文件', shortcut: 'Ctrl+W', disabled: !activeTab, action: () => activeTab && closeTab(activeTab.path) },
         { sep: true },
+        { label: '重启 SourceLook', shortcut: 'Ctrl+Alt+R', action: () => { window.location.reload(); } },
         { label: '关闭 SourceLook', action: () => setMode('D') },
       ];
+      const buildAiAskContext = (word, line) => {
+        const adapter = adapterRef.current;
+        const model = adapter?.raw.getModel();
+        const file = activeRef.current || activePath;
+        const sel = adapter?.getSelection?.();
+        if (sel && sel.empty !== true && String(sel.text || '').trim() !== '') {
+          const raw = String(sel.text);
+          const capped = raw.length > 30000 ? raw.slice(0, 30000) : raw;
+          return {
+            mode: 'selection',
+            file,
+            startLine: sel.start?.line || line,
+            endLine: sel.end?.line || line,
+            code: capped,
+            truncated: capped.length < raw.length,
+            word: '',
+            line,
+            text: '',
+          };
+        }
+        const lineNo = Math.max(1, Number(line) || 1);
+        return {
+          mode: 'symbol',
+          file,
+          startLine: lineNo,
+          endLine: lineNo,
+          code: model ? model.getLineContent(lineNo) : '',
+          truncated: false,
+          word: word || '',
+          line: lineNo,
+          text: '',
+        };
+      };
+
       const editMenu = [
         { label: '撤销', shortcut: 'Ctrl+Z', action: () => editorAction('undo') },
         { label: '重做', shortcut: 'Ctrl+Y', action: () => editorAction('redo') },
@@ -4938,8 +4993,11 @@ ${following.join('\n')}
         { label: '粘贴', shortcut: 'Ctrl+V', action: () => editorAction('editor.action.clipboardPasteAction') },
         { label: '全选', shortcut: 'Ctrl+A', action: () => editorAction('editor.action.selectAll') },
         { sep: true },
-        { label: '查找（本文件）', shortcut: 'Ctrl+F', action: () => revealFileFind() },
-        { label: '查找（全项目）', shortcut: 'Ctrl+Shift+F', action: () => { setSymbolQuery(''); setSymbolOpen(true); } },
+        { label: '查找', action: () => {
+          const word = adapterRef.current?.getWordAtCursor?.() ?? '';
+          if (word !== '') { void searchCodeRef.current?.(word); return; }
+          setFindPrompt('');
+        } },
         { label: '跳转行…', action: () => setGotoLine('') },
         { sep: true },
         { label: '高亮光标处的词', shortcut: 'Shift+F8', action: () => toggleHighlight(adapterRef.current?.getWordAtCursor?.() ?? '') },
@@ -4947,11 +5005,7 @@ ${following.join('\n')}
         { label: 'Git 信息', shortcut: 'Alt+G', action: () => { void openGitAt(cursorRef.current.line); } },
         {
           label: 'AI 解释',
-          action: () => setAiAsk({
-            word: adapterRef.current?.getWordAtCursor?.() ?? '',
-            line: cursorRef.current.line,
-            text: '',
-          }),
+          action: () => setAiAsk(buildAiAskContext(adapterRef.current?.getWordAtCursor?.() ?? '', cursorRef.current.line)),
         },
       ];
       const viewMenu = [
@@ -4978,18 +5032,7 @@ ${following.join('\n')}
         { label: '自定义代码配色…', action: () => setColorPanelOpen(true) },
         { label: '解析与增强…', action: () => setEnhanceOpen(true) },
         { sep: true },
-        { label: '重启 SourceLook', shortcut: 'Ctrl+Alt+R', action: () => { window.location.reload(); } },
         mode === 'C' ? { label: '隐藏 DSH 面板', shortcut: 'Ctrl+Alt+B', action: () => setMode('P') } : null,
-        { sep: true },
-        {
-          label: indexInfo?.building === true ? '取消索引' : indexInfo?.built === true ? '重建索引' : '建立索引',
-          action: () => {
-            if (indexInfo?.building === true) void cancelIndex();
-            else void startIndex();
-          },
-        },
-        { sep: true },
-        { label: '关于 SourceLook', action: () => setAboutOpen(true) },
       ];
       const helpMenu = [
         { label: '关于 SourceLook', action: () => setAboutOpen(true) },
@@ -5080,7 +5123,7 @@ const topbar = h('header', { className: 'sl-topbar' },
           onClick: () => {
             const rect = pathBtnRef.current?.getBoundingClientRect();
             if (rect) {
-              const width = 380;
+              const width = 420;
               setPathAnchor({
                 left: Math.max(8, Math.min(Math.round(rect.left), Math.round(window.innerWidth - width - 12))),
                 top: Math.round(rect.bottom + 6),
@@ -5155,7 +5198,7 @@ h('button', {
           onClick: () => {
             if (mode === 'C') { setMode('P'); return; }
             /* 打开 DSH 时默认与右侧全局窗同宽。 */
-            setDshWidth(globalWidth);
+            setDshWidth(clampDshWidth(Math.max(Math.round(viewportWidth / 3), globalWidth), viewportWidth));
             setMode('C');
           },
         },
@@ -5310,7 +5353,7 @@ h('button', {
                 )),
             ),
           ),
-          h('div', { className: 'sl-editor-wrap' },
+          h('div', { className: 'sl-editor-wrap', 'data-wm': '代码窗' },
             h('div', {
               ref: editorHostRef,
               className: `sl-editor-host${editorVisible ? '' : ' is-priming'}`,
@@ -5390,18 +5433,12 @@ h('button', {
         ? (indexPct === null ? '索引中…' : `索引中 ${Math.min(99, indexPct)}% · ${indexInfo.progress?.done ?? 0}/${indexInfo.progress?.total ?? 0} 文件`)
         : indexInfo?.built === true
           ? `已索引 ${Number(indexInfo.symbolCount || 0).toLocaleString('en-US')} 符号 / ${Number(indexInfo.fileCount || 0).toLocaleString('en-US')} 文件 · ${indexInfo.fromCache === true ? '缓存' : '构建'}${indexInfo.parserStale === true ? ' · 解析器已更新，建议重建' : (indexInfo.stale === true ? ' · 索引过期' : '')}${indexInfo.truncated === true ? ' · 文件数超上限，仅索引了前 12 万' : ''}`
-          : '未建立索引 · 点击建立';
+          : '未建立索引';
 
       const status = h('footer', { className: 'sl-statusbar' },
-        h('button', {
-          type: 'button',
+        h('span', {
           className: `sl-st-index${indexInfo?.built === true && indexInfo?.stale !== true ? ' ok' : ''}${indexInfo?.building === true ? ' building' : ''}`,
-          disabled: indexBusy,
-          title: indexInfo?.building === true ? '取消索引' : indexInfo?.built === true ? '重建索引' : '建立索引',
-          onClick: () => {
-            if (indexInfo?.building === true) void cancelIndex();
-            else void startIndex();
-          },
+          title: '索引状态（只读）；刷新索引请点标题栏的项目图标',
         }, statusIndexText),
         activeTab?.dirty ? h('span', { className: 'sl-st-dirty', title: '当前文件有未保存的修改（Ctrl+S 保存）' }, '● 已修改') : null,
         highlight !== null ? h('span', {
@@ -5665,6 +5702,24 @@ h('button', {
         ),
       )) : null;
 
+      const sendAiAsk = () => {
+        if (aiAsk === null) return;
+        const question = aiAsk.text.trim();
+        const fallback = aiAsk.mode === 'selection'
+          ? '请解释这段代码在做什么。'
+          : '请解释这个符号的含义和用法。';
+        const ask = question || fallback;
+        const range = aiAsk.mode === 'selection'
+          ? `${aiAsk.startLine}-${aiAsk.endLine}`
+          : String(aiAsk.line);
+        const head = aiAsk.mode === 'selection'
+          ? `请解释下面选中的代码。\n文件：${aiAsk.file}:${range}${aiAsk.truncated ? '（已截断）' : ''}`
+          : `请解释这个符号。\n文件：${aiAsk.file}:${range}\n符号：${aiAsk.word || '（当前行）'}`;
+        const prompt = `${head}\n代码：\n\`\`\`c\n${aiAsk.code}\n\`\`\`\n我的问题：${ask}`;
+        setAiAsk(null);
+        void promptToDsh(prompt);
+      };
+
       const jumpToLine = (value) => {
         const real = Math.round(Number(value));
         const model = adapterRef.current?.raw.getModel();
@@ -5694,8 +5749,10 @@ h('button', {
         },
         {
           label: '查找',
-          disabled: editorMenu.word === '',
-          action: () => { void searchCodeRef.current?.(editorMenu.word); },
+          action: () => {
+            if (editorMenu.word) { void searchCodeRef.current?.(editorMenu.word); return; }
+            setFindPrompt('');
+          },
         },
         macroReady ? {
           label: '展开宏',
@@ -5722,7 +5779,7 @@ h('button', {
           label: 'AI 解释',
           accent: true,
           action: () => {
-            setAiAsk({ word: editorMenu.word || '', line: editorMenu.line, text: '' });
+            setAiAsk(buildAiAskContext(editorMenu.word || '', editorMenu.line));
             setEditorMenu(null);
           },
         },
@@ -6255,12 +6312,18 @@ h('button', {
           }, h(Icon, { name: 'close', size: 12 })),
         ),
       ),
-      /* 路径 + 索引按钮同一行：按钮贴在路径右边，颜色跟索引状态一致。 */
-      h('div', { className: 'sl-path-pop-row' },
-        h('div', {
-          className: `sl-path-pop-path idx-${indexState}`,
-          title: rootInfo?.root ?? '',
-        }, rootInfo?.root || '未打开项目'),
+      h('div', {
+        className: `sl-path-pop-path idx-${indexState}`,
+        title: rootInfo?.root ?? '',
+      }, rootInfo?.root || '未打开项目'),
+      h('div', { className: 'sl-path-pop-actions' },
+        h('button', {
+          type: 'button', className: 'sl-btn',
+          onClick: () => {
+            setPathOpen(false);
+            openProjectMenu();
+          },
+        }, '切换项目…'),
         h('button', {
           type: 'button',
           className: `sl-btn idx-btn idx-${indexState}`,
@@ -6272,19 +6335,6 @@ h('button', {
             else void startIndex();
           },
         }, indexState === 'building' ? '取消索引' : (indexState === 'ready' ? '刷新索引' : '创建索引')),
-      ),
-      h('div', { className: 'sl-path-pop-actions' },
-        h('button', {
-          type: 'button', className: 'sl-btn',
-          onClick: () => {
-            setPathOpen(false);
-            openProjectMenu();
-          },
-        }, '切换项目目录…'),
-        h('button', {
-          type: 'button', className: 'sl-btn',
-          onClick: () => { setPickerOpen(true); setPathOpen(false); },
-        }, '打开文件…'),
       )) : null;
 
 
@@ -6349,6 +6399,54 @@ h('button', {
               h('button', { type: 'button', className: 'sl-btn primary', onClick: () => jumpToLine(gotoLine) }, '跳转'),
             ),
           )) : null,
+          findPrompt !== null ? h('div', {
+            className: 'sl-overlay',
+            role: 'presentation',
+            onMouseDown: (event) => {
+              if (event.target === event.currentTarget) setFindPrompt(null);
+            },
+          },
+          h('div', { className: 'sl-about sl-goto', role: 'dialog', 'aria-modal': 'true', 'aria-label': '查找' },
+            h('div', { className: 'sl-about-head' },
+              h('div', { className: 'sl-about-brand', style: { fontSize: '16px' } }, '查找'),
+              h('button', {
+                type: 'button', className: 'sl-icon-btn', title: '关闭',
+                onClick: () => setFindPrompt(null),
+              }, h(Icon, { name: 'close', size: 14 })),
+            ),
+            h('p', { className: 'sl-about-lead' }, '输入要查找的内容，回车在索引里查找。'),
+            h('input', {
+              className: 'sl-goto-input',
+              type: 'text',
+              autoFocus: true,
+              value: findPrompt,
+              placeholder: '关键字或正则',
+              onChange: (event) => setFindPrompt(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setFindPrompt(null);
+                } else if (event.key === 'Enter') {
+                  event.preventDefault();
+                  const query = findPrompt.trim();
+                  setFindPrompt(null);
+                  if (query !== '') void searchCodeRef.current?.(query);
+                }
+              },
+            }),
+            h('div', { className: 'sl-about-actions' },
+              h('button', { type: 'button', className: 'sl-btn', onClick: () => setFindPrompt(null) }, '取消'),
+              h('button', {
+                type: 'button',
+                className: 'sl-btn primary',
+                onClick: () => {
+                  const query = findPrompt.trim();
+                  setFindPrompt(null);
+                  if (query !== '') void searchCodeRef.current?.(query);
+                },
+              }, '查找'),
+            ),
+          )) : null,
           aiAsk !== null ? h('div', {
             className: 'sl-overlay',
             role: 'presentation',
@@ -6364,8 +6462,14 @@ h('button', {
                 onClick: () => setAiAsk(null),
               }, h(Icon, { name: 'close', size: 14 })),
             ),
-            h('p', { className: 'sl-about-lead' },
-              `${aiAsk.word ? `符号 ${aiAsk.word} · ` : ''}${activePath}:${aiAsk.line}`),
+            h('div', { className: 'sl-ai-ctx' },
+              h('div', { className: 'sl-ai-ctx-head' },
+                `${aiAsk.mode === 'selection' ? '选中代码' : '符号'} · ${aiAsk.file}:`
+                + `${aiAsk.mode === 'selection' ? `${aiAsk.startLine}-${aiAsk.endLine}` : aiAsk.line}`
+                + `${aiAsk.word ? ` · ${aiAsk.word}` : ''}`
+                + `${aiAsk.truncated ? ' · 已截断' : ''}`),
+              h('pre', { className: 'sl-ai-ctx-code' }, aiAsk.code),
+            ),
             h('textarea', {
               className: 'sl-ai-ask-input',
               autoFocus: true,
@@ -6382,9 +6486,7 @@ h('button', {
                   setAiAsk(null);
                 } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
                   event.preventDefault();
-                  const question = aiAsk.text.trim();
-                  openAi('explain', aiAsk.word, question, aiAsk.line);
-                  setAiAsk(null);
+                  sendAiAsk();
                 }
               },
             }),
@@ -6393,11 +6495,7 @@ h('button', {
               h('button', {
                 type: 'button',
                 className: 'sl-btn primary',
-                onClick: () => {
-                  const question = aiAsk.text.trim();
-                  openAi('explain', aiAsk.word, question, aiAsk.line);
-                  setAiAsk(null);
-                },
+                onClick: () => sendAiAsk(),
               }, '发送到 DSH'),
             ),
           )) : null,
