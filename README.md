@@ -88,12 +88,9 @@
 
 模式 1 只有插件、专心读代码；模式 3 只留 DSH，左上角标题栏保留一个**插件图标**（`应用 编辑 ⬚`），点一下回到阅读器。
 
-<p align="center">
-  <img src="docs/screenshots/01-overlay-p.png" width="420" alt="模式 1：只有插件">
-  <img src="docs/screenshots/03-dsh-only-d.png" width="420" alt="模式 3：只有 DSH">
-  <br>
-  <sub>模式 1：只有插件　·　模式 3：只有 DSH</sub>
-</p>
+| 模式 1：只有插件 | 模式 3：只有 DSH |
+|:---:|:---:|
+| <img src="docs/screenshots/01-overlay-p.png" width="420" alt="模式 1：只有插件"> | <img src="docs/screenshots/03-dsh-only-d.png" width="420" alt="模式 3：只有 DSH"> |
 
 ---
 
