@@ -408,17 +408,75 @@
       const [monacoReload, setMonacoReload] = useState(0);
 
       const [indexInfo, setIndexInfo] = useState(null);
+      const [fileIndexStatus, setFileIndexStatus] = useState(null);   // 当前文件是否在索引里
       const [indexBusy, setIndexBusy] = useState(false);
-      const [indexConfirm, setIndexConfirm] = useState(false);      const [indexPanelOpen, setIndexPanelOpen] = useState(false);
+      /* 索引范围向导（创建/刷新共用）。排除仅作用于索引，文件树不受影响。 */
+      const [scopeOpen, setScopeOpen] = useState(false);
+      const [scopeStep, setScopeStep] = useState(1);
+      const [scopeDetect, setScopeDetect] = useState(null);
+      const [scopeExcludes, setScopeExcludes] = useState([]);
+      const [scopeIncludes, setScopeIncludes] = useState([]);
+      const [scopeSuspended, setScopeSuspended] = useState([]);   // 本次「不保留」的项（仍显示，白底绿字）
+      const [scopeTemp, setScopeTemp] = useState([]);             // 临时保留（勾回产生，取消勾选即删；项目级）
+      const [scopeSilent, setScopeSilent] = useState([]);         // 已删按钮但仍保留的路径（不显示）
+      const [scopeJumpRel, setScopeJumpRel] = useState('');
+      const [scopeButtons, setScopeButtons] = useState([]);
+      const [scopeCustom, setScopeCustom] = useState([]);
+      const [scopeHidden, setScopeHidden] = useState([]);
+      const [scopeManual, setScopeManual] = useState([]);
+      const [scopePos, setScopePos] = useState({ x: 0, y: 0 });
+      const [scopeBuild, setScopeBuild] = useState(null);   // null | running | done | failed | canceled
+      const [scopeTicker, setScopeTicker] = useState([]);   // 累积最近处理过的目录（多行实时列表）
+      const [scopeNodes, setScopeNodes] = useState({});
+      const [scopeOpenDirs, setScopeOpenDirs] = useState({});
+      const [scopeQuery, setScopeQuery] = useState('');
+      const [scopeFindResults, setScopeFindResults] = useState([]);
+      const [scopeFindPending, setScopeFindPending] = useState(false);
+      const [scopeStats, setScopeStats] = useState(null);
+      const [scopeError, setScopeError] = useState('');
+      const [scopeSaveLabel, setScopeSaveLabel] = useState('');
+      const [scopeAiOpen, setScopeAiOpen] = useState(false);
+      const [scopeAiText, setScopeAiText] = useState('');
+      const [scopeAiBusy, setScopeAiBusy] = useState(false);
+      const [scopeAiPreview, setScopeAiPreview] = useState(null);
+      const [scopeAiFallback, setScopeAiFallback] = useState('');
+      const [scopeAiPaste, setScopeAiPaste] = useState('');
+      const [indexPanelOpen, setIndexPanelOpen] = useState(false);
       const [indexPanelFinal, setIndexPanelFinal] = useState(null);
       const [indexPanelPos, setIndexPanelPos] = useState(null);
       const [indexCancelRequested, setIndexCancelRequested] = useState(false);
+      const [scopeKeepBundles, setScopeKeepBundles] = useState([]);   // 命名自定义保留（名字 + 多路径）
+      const [scopeBundlesOff, setScopeBundlesOff] = useState([]);     // 本次“不保留”的命名自定义保留 id
+      const [scopeKeepName, setScopeKeepName] = useState('');         // 临时保留区右侧的命名输入框
+
+      const activeBundlePaths = useMemo(() => {
+        const out = [];
+        for (const b of scopeKeepBundles) {
+          if (!b || scopeBundlesOff.includes(b.id)) continue;
+          for (const p of (Array.isArray(b.keep) ? b.keep : [])) out.push(p);
+        }
+        return Array.from(new Set(out));
+      }, [scopeKeepBundles, scopeBundlesOff]);
+      const allBundlePaths = useMemo(() => {
+        const out = [];
+        for (const b of scopeKeepBundles) for (const p of (Array.isArray(b?.keep) ? b.keep : [])) out.push(p);
+        return Array.from(new Set(out));
+      }, [scopeKeepBundles]);
+      /* 已经进入自定义保留（单项或命名按钮）的临时项不再显示/生效，临时区只留还没归入自定义的。 */
+      const visibleTemp = useMemo(() => {
+        const customPaths = [...scopeIncludes, ...scopeSuspended, ...allBundlePaths];
+        if (customPaths.length === 0) return scopeTemp;
+        return scopeTemp.filter((p) => !customPaths.some((cp) => p === cp || p.startsWith(cp + '/')));
+      }, [scopeTemp, scopeIncludes, scopeSuspended, allBundlePaths]);
 
       useEffect(() => {
         if (!indexInfo) return undefined;
         if (indexInfo.building === true) {
-          setIndexPanelOpen(true);
-          setIndexPanelFinal(null);
+          /* 向导里已经在显示进度时不再另开面板。 */
+          if (!scopeOpen) {
+            setIndexPanelOpen(true);
+            setIndexPanelFinal(null);
+          }
           return undefined;
         }
         if (indexPanelOpen !== true) return undefined;
@@ -433,7 +491,7 @@
           setIndexCancelRequested(false);
         }, delay);
         return () => window.clearTimeout(timer);
-      }, [indexInfo]);
+      }, [indexInfo, scopeOpen]);
 
       const startIndexPanelDrag = useCallback((event) => {
         if (event.button !== 0) return;
@@ -617,6 +675,7 @@
 
       const openAiEditRef = useRef(null);
       const startIndexRef = useRef(null);
+      const scopeBuildSeenRef = useRef(false);
       const openFileAtRef = useRef(null);
       const symbolOpenRef = useRef(false);
       symbolOpenRef.current = symbolOpen;
@@ -1601,6 +1660,30 @@
         return () => { alive = false; window.clearTimeout(timer); };
       }, [activePath, rootInfo?.root, indexInfo?.builtAt, indexInfo?.symbolCount, outlineTick]);
 
+      /* 当前文件是否建立了索引（面包屑旁的标记）：随文件、索引构建状态刷新。 */
+      useEffect(() => {
+        if (!rootInfo?.root || activePath === '') {
+          setFileIndexStatus(null);
+          return undefined;
+        }
+        let alive = true;
+        setFileIndexStatus((prev) => (prev && prev.path === activePath ? prev : null));
+        const timer = window.setTimeout(async () => {
+          try {
+            const data = await api(`/index/file-status?path=${encodeURIComponent(activePath)}`, undefined, sessionRef.current);
+            if (!alive) return;
+            setFileIndexStatus({
+              path: activePath,
+              indexed: data?.indexed === true,
+              reason: String(data?.reason || 'missing'),
+            });
+          } catch {
+            if (alive) setFileIndexStatus({ path: activePath, indexed: false, reason: 'unknown' });
+          }
+        }, 120);
+        return () => { alive = false; window.clearTimeout(timer); };
+      }, [activePath, rootInfo?.root, indexInfo?.built, indexInfo?.builtAt, indexInfo?.building, indexInfo?.fileCount]);
+
       /* Declaration colouring. The index describes the file on disk, so a dirty
        * buffer must not be painted (its line numbers have moved). Papering over
        * that would put colour on unrelated code, which KernelSight explicitly
@@ -2532,18 +2615,120 @@
         }
       }, [openFileAt, liveEditorLine]);;
 
-      const startIndex = useCallback(async (confirmed = false) => {
-        if (!rootInfo) return;
-        if (!confirmed && indexInfo?.built === true && indexInfo?.building !== true) {
-          setIndexConfirm(true);
-          return;
-        }
-        setIndexBusy(true);
-        /* 面板立刻打开（别等第一次轮询）：用户点了"刷新索引"，马上就该看到进度。 */
-        setIndexPanelFinal(null);
-        setIndexPanelOpen(true);
+      /* ---- 索引范围向导：树的懒加载 / 勾选状态 / 快捷排除 ------------------ */
+      const loadScopeDir = useCallback(async (rel) => {
+        setScopeNodes((prev) => (prev[rel] ? prev : { ...prev, [rel]: { loading: true, entries: [] } }));
         try {
-          const response = await api('/index/build', { method: 'POST' }, sessionRef.current);
+          const data = await api(`/tree?path=${encodeURIComponent(rel)}`, undefined, sessionRef.current);
+          setScopeNodes((prev) => ({
+            ...prev,
+            [rel]: {
+              loading: false,
+              entries: Array.isArray(data?.entries) ? data.entries : [],
+              truncated: data?.truncated === true,
+            },
+          }));
+        } catch (error) {
+          setScopeNodes((prev) => ({
+            ...prev,
+            [rel]: { loading: false, entries: [], error: errorText(error, tRef.current) },
+          }));
+        }
+      }, []);
+
+      const toggleScopeDir = useCallback((rel) => {
+        setScopeOpenDirs((prev) => ({ ...prev, [rel]: !prev[rel] }));
+        if (!scopeNodes[rel]) void loadScopeDir(rel);
+      }, [scopeNodes, loadScopeDir]);
+
+      const openScopeWizard = useCallback(async () => {
+        if (!rootInfo) return;
+        setScopeError('');
+        setScopeStep(1);
+        setScopeOpen(true);
+        setScopeNodes({});
+        setScopeOpenDirs({});
+        setScopeQuery('');
+        setScopeFindResults([]);
+        setScopeFindPending(false);
+        setScopeManual([]);
+        setScopeBuild(null);
+        setScopeTicker([]);
+        setScopeTemp([]);
+        setScopeKeepBundles([]);
+        setScopeBundlesOff([]);
+        setScopeKeepName('');
+        setScopeDetect(null);
+        setScopeIncludes([]);
+        setScopeSuspended([]);
+        scopeBuildSeenRef.current = false;
+        setIndexCancelRequested(false);
+        /* 打开时按母窗口计算位置/尺寸，保证右下角的缩放手柄永远在可视区。 */
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const w = Math.min(1320, Math.max(320, vw - 32));
+        const h = Math.min(820, Math.max(240, vh - 80));
+        setScopePos({
+          x: Math.max(12, Math.round((vw - w) / 2)),
+          y: Math.max(52, Math.round(48 + (vh - 48 - h) / 2)),
+        });
+        setScopeSaveLabel('');
+        setScopeAiOpen(false);
+        setScopeAiPreview(null);
+        setScopeAiText('');
+        setScopeAiFallback('');
+        setScopeAiPaste('');
+        setScopeStats(null);
+        try {
+          const data = await api('/index/scope', undefined, sessionRef.current);
+          if (data?.ok !== true) throw new Error('无法读取索引范围');
+          setScopeDetect(data.detect || null);
+          const savedExcludes = Array.isArray(data.scope?.excludes) ? data.scope.excludes : [];
+          /* 点开头目录默认排除：所有项目一上来就有，按钮默认高亮。 */
+          setScopeExcludes(Array.from(new Set(['.*', ...savedExcludes])));
+          /* 自定义保留只来自全局保留 + 命名保留；临时保留只来自项目 scope.temp。
+             旧版项目 scope.includes 不再加载（否则已删除的自定义保留会以临时项复活、顶住代码树）。 */
+          const projectTemp = Array.isArray(data.scope?.temp) ? data.scope.temp : [];
+          const globalKeeps = Array.isArray(data.keeps) ? data.keeps : [];
+          setScopeIncludes(Array.from(new Set(globalKeeps)));
+          setScopeSuspended([]);
+          setScopeTemp(Array.from(new Set(projectTemp)));
+          setScopeSilent(Array.isArray(data.scope?.silent) ? data.scope.silent : []);
+          setScopeKeepBundles(Array.isArray(data.keepBundles) ? data.keepBundles : []);
+          setScopeBundlesOff([]);
+          setScopeKeepName('');
+          setScopeButtons(Array.isArray(data.buttons) ? data.buttons : []);
+          setScopeCustom(Array.isArray(data.custom) ? data.custom : []);
+          setScopeHidden(Array.isArray(data.hidden) ? data.hidden : []);
+          void loadScopeDir('');
+        } catch (error) {
+          setScopeError(errorText(error, tRef.current));
+        }
+      }, [rootInfo, loadScopeDir]);
+
+      const startIndex = useCallback(async (confirmed = false, scope = null, opts = null) => {
+        if (!rootInfo) return;
+        /* 创建/刷新都先弹向导；用户确认范围后才真正开始。 */
+        if (!confirmed) { void openScopeWizard(); return; }
+        const keepDialog = !!(opts && opts.keepDialog);
+        setIndexBusy(true);
+        /* 从向导启动时进度就显示在向导里，不再另开面板。 */
+        if (!keepDialog) {
+          setIndexPanelFinal(null);
+          setIndexPanelOpen(true);
+        }
+        try {
+          const body = scope === null ? {} : {
+            excludes: Array.isArray(scope.excludes) ? scope.excludes : [],
+            includes: Array.isArray(scope.includes) ? scope.includes : [],
+            temp: Array.isArray(scope.temp) ? scope.temp : [],
+            silent: Array.isArray(scope.silent) ? scope.silent : [],
+            bundlePaths: Array.isArray(scope.bundlePaths) ? scope.bundlePaths : [],
+          };
+          const response = await api('/index/build', {
+            method: 'POST',
+            body: JSON.stringify(body),
+          }, sessionRef.current);
           if (response?.state) setIndexInfo(response.state);
           else void refreshIndex();
         } catch (error) {
@@ -2551,9 +2736,453 @@
         } finally {
           setIndexBusy(false);
         }
-      }, [rootInfo, refreshIndex, indexInfo]);
+      }, [rootInfo, refreshIndex, openScopeWizard]);
 
       startIndexRef.current = startIndex;
+
+      /* 排除集 + 反选例外集：更深的一端胜出。 */
+      const scopeHasUnder = useCallback((list, rel) => list.some((p) => p !== rel && p.startsWith(rel + '/')), []);
+      const scopeEffective = useCallback((rel) => {
+        const segs = rel.split('/');
+        /* `.*` = 排除所有点开头目录（与 host 端同一套语义）。 */
+        let dotExcluded = false;
+        if (scopeExcludes.indexOf('.*') >= 0) {
+          for (let i = 0; i < segs.length; i += 1) {
+            if (segs[i].startsWith('.')) { dotExcluded = true; break; }
+          }
+        }
+        let ex = dotExcluded ? 100000 : -1;
+        for (const p of scopeExcludes) {
+          if (p === '.*') continue;
+          if (rel === p || rel.startsWith(p + '/')) ex = Math.max(ex, p.length);
+        }
+        if (ex < 0) return true;
+        let inc = -1;
+        for (const p of scopeIncludes) if (rel === p || rel.startsWith(p + '/')) inc = Math.max(inc, p.length);
+        for (const p of visibleTemp) if (rel === p || rel.startsWith(p + '/')) inc = Math.max(inc, p.length);
+        for (const p of scopeSilent) if (rel === p || rel.startsWith(p + '/')) inc = Math.max(inc, p.length);
+        for (const p of activeBundlePaths) if (rel === p || rel.startsWith(p + '/')) inc = Math.max(inc, p.length);
+        return !(ex > inc);
+      }, [scopeExcludes, scopeIncludes, visibleTemp, scopeSilent, activeBundlePaths]);
+      const scopeState = useCallback((rel) => {
+        const included = scopeEffective(rel);
+        const allInc = [...scopeIncludes, ...visibleTemp, ...scopeSilent, ...activeBundlePaths];
+        const partial = included ? scopeHasUnder(scopeExcludes, rel) : scopeHasUnder(allInc, rel);
+        return { included, partial };
+      }, [scopeEffective, scopeHasUnder, scopeExcludes, scopeIncludes, visibleTemp, scopeSilent, activeBundlePaths]);
+
+      const scopeUnder = useCallback((list, rel) => list.some((p) => rel === p || rel.startsWith(p + '/')), []);
+
+      const toggleScopeNode = useCallback((rel) => {
+        const included = scopeEffective(rel);
+        if (included) {
+          const coveredByBundle = activeBundlePaths.some((p) => p === rel || rel.startsWith(p + '/'));
+          const isKeep = scopeIncludes.includes(rel) || scopeTemp.includes(rel) || scopeSilent.includes(rel)
+            || coveredByBundle;
+          /* 取消父目录：自定义保留只置为「本次不保留」（按钮仍在）；临时保留直接删。 */
+          const affectedCustom = scopeIncludes.filter((p) => p === rel || p.startsWith(rel + '/'));
+          if (affectedCustom.length > 0) {
+            setScopeIncludes((prev) => prev.filter((p) => !affectedCustom.includes(p)));
+            setScopeSuspended((prev) => Array.from(new Set([...prev, ...affectedCustom])));
+          }
+          /* 命名自定义保留：覆盖到的按钮置为“本次不保留”（按钮保留，可再点回）。 */
+          const hitBundles = scopeKeepBundles.filter((b) => Array.isArray(b.keep)
+            && b.keep.some((p) => p === rel || p.startsWith(rel + '/')));
+          if (hitBundles.length > 0) {
+            setScopeBundlesOff((prev) => Array.from(new Set([...prev, ...hitBundles.map((b) => b.id)])));
+          }
+          setScopeTemp((prev) => prev.filter((p) => p !== rel && !p.startsWith(rel + '/')));
+          setScopeSilent((prev) => prev.filter((p) => p !== rel && !p.startsWith(rel + '/')));
+          if (!isKeep) {
+            setScopeManual((prev) => Array.from(new Set([...prev.filter((p) => p !== rel), rel])));
+            setScopeExcludes((prev) => Array.from(new Set([...prev.filter((p) => p !== rel), rel])));
+          }
+          return;
+        }
+        /* 当前被排除：若正好是手工排除 → 撤销（恢复原样），不进保留区。 */
+        if (scopeManual.includes(rel)) {
+          setScopeManual((prev) => prev.filter((p) => p !== rel));
+          setScopeExcludes((prev) => prev.filter((p) => p !== rel));
+          return;
+        }
+        setScopeSilent((prev) => prev.filter((p) => p !== rel));
+        /* 同名自定义保留处于“未点击” → 直接恢复它，不新建临时项。 */
+        if (scopeSuspended.includes(rel)) {
+          setScopeSuspended((prev) => prev.filter((p) => p !== rel));
+          setScopeIncludes((prev) => Array.from(new Set([...prev, rel])));
+          return;
+        }
+        /* 否则被排除按钮排除 → 新建临时保留（取消勾选即删）。 */
+        setScopeTemp((prev) => Array.from(new Set([...prev.filter((p) => p !== rel), rel])));
+      }, [scopeEffective, scopeIncludes, scopeTemp, scopeSuspended, scopeSilent, scopeManual, activeBundlePaths, scopeKeepBundles]);
+
+      const updateBundlePaths = useCallback(async (id, keep) => {
+        try {
+          const data = await api('/index/keeps/bundles/update', {
+            method: 'POST', body: JSON.stringify({ id, keep }),
+          }, sessionRef.current);
+          if (data && data.ok !== true) throw new Error('更新失败');
+          setScopeKeepBundles((prev) => {
+            if (data && data.removed === true) return prev.filter((b) => b.id !== id);
+            const nextKeep = data && data.bundle && Array.isArray(data.bundle.keep) ? data.bundle.keep : keep;
+            return prev.map((b) => (b.id === id ? { ...b, keep: nextKeep } : b));
+          });
+          if (data && data.removed === true) setScopeBundlesOff((prev) => prev.filter((x) => x !== id));
+        } catch (error) { setScopeError(errorText(error, tRef.current)); }
+      }, []);
+
+      /* 点临时保留按钮：未加入 → 添加自定义保留；已加入 → 再次点击取消自定义保留（临时保留仍在，勾选不变）。 */
+      const toggleTempPromote = useCallback((rel) => {
+        const inIndividual = scopeIncludes.includes(rel) || scopeSuspended.includes(rel);
+        if (inIndividual) {
+          setScopeIncludes((prev) => prev.filter((p) => p !== rel));
+          setScopeSuspended((prev) => prev.filter((p) => p !== rel));
+          setScopeSilent((prev) => prev.filter((p) => p !== rel));
+          return;
+        }
+        /* 已被“命名自定义保留按钮”覆盖 → 从按钮里移除这个路径（按钮空了就删掉）。 */
+        const covering = scopeKeepBundles.filter((b) => Array.isArray(b.keep)
+          && b.keep.some((p) => p === rel || rel.startsWith(p + '/')));
+        if (covering.length > 0) {
+          for (const b of covering) {
+            const next = b.keep.filter((p) => !(p === rel || rel.startsWith(p + '/')));
+            void updateBundlePaths(b.id, next);
+          }
+          return;
+        }
+        setScopeSuspended((prev) => prev.filter((p) => p !== rel));
+        setScopeSilent((prev) => prev.filter((p) => p !== rel));
+        setScopeTemp((prev) => prev.filter((p) => p !== rel));
+        setScopeIncludes((prev) => Array.from(new Set([...prev, rel])));
+      }, [scopeIncludes, scopeSuspended, scopeKeepBundles, updateBundlePaths]);
+
+      /* 「全部自定义保留」：输入名字，把所有临时保留合并成一个命名自定义保留按钮。 */
+      const addKeepBundle = useCallback(async () => {
+        const name = String(scopeKeepName || '').trim();
+        if (name === '') { setScopeError('请先输入自定义保留名。'); return; }
+        const paths = Array.from(new Set(visibleTemp));
+        if (paths.length === 0) { setScopeError('临时保留区为空，无法创建。'); return; }
+        try {
+          const data = await api('/index/keeps/bundles', {
+            method: 'POST',
+            body: JSON.stringify({ profileId: scopeDetect?.profileId || '', label: name, keep: paths }),
+          }, sessionRef.current);
+          if (data?.ok !== true) throw new Error(data?.error || '保存失败');
+          const bundle = data.bundle;
+          setScopeKeepBundles((prev) => [...prev, {
+            id: bundle.id, label: bundle.label, keep: Array.isArray(bundle.keep) ? bundle.keep : paths,
+          }]);
+          /* 这些路径已由命名按钮代表：清掉对应临时保留 + 单项自定义保留，避免重复。 */
+          const covered = (p) => paths.some((bp) => p === bp || p.startsWith(bp + '/'));
+          setScopeTemp((prev) => prev.filter((p) => !covered(p)));
+          setScopeSilent((prev) => prev.filter((p) => !covered(p)));
+          setScopeIncludes((prev) => prev.filter((p) => !covered(p)));
+          setScopeSuspended((prev) => prev.filter((p) => !covered(p)));
+          setScopeKeepName('');
+          setScopeError('');
+        } catch (error) { setScopeError(errorText(error, tRef.current)); }
+      }, [scopeKeepName, visibleTemp, scopeDetect]);
+
+      const toggleBundle = useCallback((id) => {
+        setScopeBundlesOff((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+      }, []);
+
+      const deleteKeepBundle = useCallback(async (bundle) => {
+        try {
+          await api('/index/keeps/bundles/delete', {
+            method: 'POST', body: JSON.stringify({ id: bundle.id }),
+          }, sessionRef.current);
+          setScopeKeepBundles((prev) => prev.filter((b) => b.id !== bundle.id));
+          setScopeBundlesOff((prev) => prev.filter((x) => x !== bundle.id));
+        } catch (error) { setScopeError(errorText(error, tRef.current)); }
+      }, []);
+
+      const removeTempKeep = useCallback((rel) => {
+        setScopeTemp((prev) => prev.filter((p) => p !== rel));
+      }, []);
+
+      /* 保留区按钮：点一下 = 本次不保留（白底绿字），再点 = 恢复保留。 */
+      const toggleKeep = useCallback((rel) => {
+        const on = scopeIncludes.includes(rel);
+        if (on) {
+          setScopeIncludes((prev) => prev.filter((p) => p !== rel));
+          setScopeSuspended((prev) => Array.from(new Set([...prev, rel])));
+        } else {
+          setScopeSuspended((prev) => prev.filter((p) => p !== rel));
+          setScopeSilent((prev) => prev.filter((p) => p !== rel));
+          setScopeIncludes((prev) => Array.from(new Set([...prev, rel])));
+        }
+      }, [scopeIncludes]);
+
+      /* 永久移出保留区（连定义一起删）。 */
+      const removeKeepForever = useCallback((rel) => {
+        /* 只删按钮：若它当前生效，转成不可见的 include，勾选状态保持不变。 */
+        const wasOn = scopeIncludes.includes(rel);
+        setScopeIncludes((prev) => prev.filter((p) => p !== rel));
+        setScopeSuspended((prev) => prev.filter((p) => p !== rel));
+        if (wasOn) setScopeSilent((prev) => Array.from(new Set([...prev, rel])));
+      }, [scopeIncludes]);
+
+      const applyQuickExclude = useCallback((paths) => {
+        const list = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === 'string' && p !== '');
+        if (list.length === 0) return;
+        setScopeExcludes((prev) => Array.from(new Set([...prev, ...list])));
+      }, []);
+
+      /* 统计预览（防抖 350ms）。 */
+      useEffect(() => {
+        if (!scopeOpen || scopeStep !== 1) return undefined;
+        let alive = true;
+        const timer = window.setTimeout(() => {
+          api('/index/scope/stats', {
+            method: 'POST',
+            body: JSON.stringify({
+              excludes: scopeExcludes,
+              includes: Array.from(new Set([...scopeIncludes, ...visibleTemp, ...scopeSilent, ...activeBundlePaths])),
+            }),
+          }, sessionRef.current)
+            .then((data) => { if (alive && data?.ok === true) setScopeStats(data); })
+            .catch(() => { /* 预览失败不打扰 */ });
+        }, 350);
+        return () => { alive = false; window.clearTimeout(timer); };
+      }, [scopeOpen, scopeStep, scopeExcludes, scopeIncludes, visibleTemp, scopeSilent, activeBundlePaths]);
+
+      const saveScopePreset = useCallback(async (label, exclude) => {
+        const name = String(label || '').trim();
+        if (name === '') { setScopeError('请给这个快捷项起个名字。'); return false; }
+        try {
+          const data = await api('/index/presets', {
+            method: 'POST',
+            body: JSON.stringify({ label: name, exclude, profileId: scopeDetect?.profileId || '' }),
+          }, sessionRef.current);
+          if (data?.ok !== true) throw new Error(data?.error || '保存失败');
+          setScopeCustom((prev) => [...prev, {
+            id: data.preset.id, label: data.preset.label, exclude: data.preset.exclude,
+            profileId: data.preset.profileId, builtin: false,
+          }]);
+          setScopeError('');
+          setScopeSaveLabel('');
+          return true;
+        } catch (error) {
+          setScopeError(errorText(error, tRef.current));
+          return false;
+        }
+      }, [scopeDetect]);
+
+      const refreshScopeLists = useCallback(async () => {
+        try {
+          const data = await api('/index/scope', undefined, sessionRef.current);
+          if (data?.ok === true) {
+            setScopeButtons(Array.isArray(data.buttons) ? data.buttons : []);
+            setScopeCustom(Array.isArray(data.custom) ? data.custom : []);
+            setScopeHidden(Array.isArray(data.hidden) ? data.hidden : []);
+          }
+        } catch { /* ignore */ }
+      }, []);
+
+      const buttonIsActive = useCallback((btn) => {
+        const list = Array.isArray(btn?.exclude) ? btn.exclude : [];
+        return list.length > 0 && list.every((p) => scopeExcludes.includes(p));
+      }, [scopeExcludes]);
+
+      /* 点一下排除，再点恢复；排除状态按钮高亮。 */
+      const toggleButton = useCallback((btn) => {
+        const list = (Array.isArray(btn?.exclude) ? btn.exclude : []).filter((p) => typeof p === 'string' && p !== '');
+        if (list.length === 0) return;
+        const active = list.every((p) => scopeExcludes.includes(p));
+        if (active) {
+          setScopeExcludes((prev) => prev.filter((p) => !list.includes(p)));
+        } else {
+          setScopeExcludes((prev) => Array.from(new Set([...prev, ...list])));
+        }
+        /* 排除永远不动保留区：保留优先，排除只作用于保留之外的部分。 */
+        /* 这些排除项由按钮管，不再算作「手工排除」。 */
+        setScopeManual((prev) => prev.filter((p) => !list.includes(p)));
+      }, [scopeExcludes]);
+
+      const deleteCustomButton = useCallback(async (btn) => {
+        try {
+          await api('/index/presets/delete', { method: 'POST', body: JSON.stringify({ id: btn.id }) }, sessionRef.current);
+          setScopeCustom((prev) => prev.filter((b) => b.id !== btn.id));
+          const list = Array.isArray(btn.exclude) ? btn.exclude : [];
+          setScopeExcludes((prev) => prev.filter((p) => !list.includes(p)));
+        } catch (error) { setScopeError(errorText(error, tRef.current)); }
+      }, []);
+
+      const hideBuiltinButton = useCallback(async (btn) => {
+        if (!scopeDetect || !scopeDetect.profileId) { setScopeError('未识别项目类型，无法保存按钮设置。'); return; }
+        try {
+          await api('/index/presets/hide', {
+            method: 'POST',
+            body: JSON.stringify({ profileId: scopeDetect.profileId, id: btn.id }),
+          }, sessionRef.current);
+          setScopeButtons((prev) => prev.filter((b) => b.id !== btn.id));
+          setScopeHidden((prev) => Array.from(new Set([...prev, btn.id])));
+          const list = Array.isArray(btn.exclude) ? btn.exclude : [];
+          setScopeExcludes((prev) => prev.filter((p) => !list.includes(p)));
+        } catch (error) { setScopeError(errorText(error, tRef.current)); }
+      }, [scopeDetect]);
+
+      const restoreBuiltinButtons = useCallback(async () => {
+        if (!scopeDetect || !scopeDetect.profileId) return;
+        try {
+          await api('/index/presets/restore', {
+            method: 'POST',
+            body: JSON.stringify({ profileId: scopeDetect.profileId }),
+          }, sessionRef.current);
+          setScopeHidden([]);
+          await refreshScopeLists();
+        } catch (error) { setScopeError(errorText(error, tRef.current)); }
+      }, [scopeDetect, refreshScopeLists]);
+
+      /* 「添加排除」：把当前树里手工取消的目录存成一个可切换按钮。 */
+      const addExcludeButton = useCallback(async () => {
+        const list = scopeManual.filter((p) => p !== '.*');
+        if (list.length === 0) {
+          setScopeError('先在左侧完整树里取消勾选要排除的目录，再点「添加排除」。');
+          return;
+        }
+        const ok = await saveScopePreset(scopeSaveLabel, list);
+        if (ok) {
+          /* 手工排除已经变成一个按钮，清空「当前排除」，避免重复显示。 */
+          setScopeManual([]);
+          setScopeError('');
+        }
+      }, [scopeManual, scopeSaveLabel, saveScopePreset]);
+
+      const runScopeAi = useCallback(async () => {
+        const request = scopeAiText.trim();
+        if (request === '') { setScopeError('请先写清楚想一键排除什么。'); return; }
+        setScopeAiBusy(true);
+        setScopeError('');
+        setScopeAiPreview(null);
+        try {
+          const data = await api('/index/presets/ai', {
+            method: 'POST',
+            body: JSON.stringify({
+              baseUrl: aiConfig.baseUrl,
+              apiKey: aiConfig.apiKey,
+              model: aiConfig.model,
+              request,
+            }),
+          }, sessionRef.current);
+          if (data?.ok === true) setScopeAiPreview(data);
+          else if (data?.prompt) setScopeAiFallback(data.prompt);
+          else throw new Error(data?.error || '生成失败');
+        } catch (error) {
+          setScopeError(errorText(error, tRef.current));
+        } finally {
+          setScopeAiBusy(false);
+        }
+      }, [scopeAiText, aiConfig]);
+
+      const applyScopeAiPaste = useCallback(async () => {
+        const text = scopeAiPaste.trim();
+        if (text === '') { setScopeError('先把助手返回的 JSON 粘贴进来。'); return; }
+        try {
+          const data = await api('/index/presets/parse', {
+            method: 'POST',
+            body: JSON.stringify({ text }),
+          }, sessionRef.current);
+          if (data?.ok !== true) throw new Error(data?.error || '解析失败');
+          setScopeAiPreview(data);
+          setScopeAiFallback('');
+          setScopeAiPaste('');
+          setScopeError('');
+        } catch (error) {
+          setScopeError(errorText(error, tRef.current));
+        }
+      }, [scopeAiPaste]);
+
+      /* 保留区持久化：按项目类型全局保存；换一个同类项目也能带出来。 */
+      useEffect(() => {
+        if (!scopeOpen || !scopeDetect || !scopeDetect.profileId) return undefined;
+        const timer = window.setTimeout(() => {
+          api('/index/keeps', {
+            method: 'POST',
+            body: JSON.stringify({
+              profileId: scopeDetect.profileId,
+              /* 暂停保留的项也算定义：下次打开同类项目仍是保留。 */
+              keeps: Array.from(new Set([...scopeIncludes, ...scopeSuspended])),
+            }),
+          }, sessionRef.current).catch(() => { /* 持久化失败不打扰 */ });
+        }, 500);
+        return () => window.clearTimeout(timer);
+      }, [scopeOpen, scopeDetect, scopeIncludes, scopeSuspended]);
+
+      /* 目录搜索：防抖 300ms，点结果自动展开到该目录。 */
+      const expandScopeTo = useCallback(async (rel) => {
+        const parts = String(rel || '').split('/').filter(Boolean);
+        const dirs = [''];
+        for (let i = 1; i < parts.length; i += 1) dirs.push(parts.slice(0, i).join('/'));
+        setScopeQuery('');
+        setScopeFindResults([]);
+        for (const d of dirs) { await loadScopeDir(d); }
+        setScopeOpenDirs((prev) => {
+          const next = { ...prev };
+          dirs.forEach((d) => { if (d !== '') next[d] = true; });
+          return next;
+        });
+        /* 展开完再把树跳到该目录。 */
+        setScopeJumpRel(rel);
+        window.setTimeout(() => {
+          const nodes = document.querySelectorAll('[data-scope-rel]');
+          for (const el of nodes) {
+            if (el.getAttribute('data-scope-rel') === rel) {
+              el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+              break;
+            }
+          }
+        }, 90);
+        window.setTimeout(() => setScopeJumpRel((cur) => (cur === rel ? '' : cur)), 1600);
+      }, [loadScopeDir]);
+
+      useEffect(() => {
+        if (!scopeOpen || scopeStep !== 1) return undefined;
+        const q = scopeQuery.trim();
+        if (q === '') { setScopeFindResults([]); setScopeFindPending(false); return undefined; }
+        let alive = true;
+        setScopeFindPending(true);
+        const timer = window.setTimeout(() => {
+          api(`/index/scope/find?q=${encodeURIComponent(q)}`, undefined, sessionRef.current)
+            .then((data) => { if (alive && data?.ok === true) setScopeFindResults(Array.isArray(data.items) ? data.items : []); })
+            .catch(() => { if (alive) setScopeFindResults([]); })
+            .finally(() => { if (alive) setScopeFindPending(false); });
+        }, 300);
+        return () => { alive = false; window.clearTimeout(timer); };
+      }, [scopeOpen, scopeStep, scopeQuery]);
+
+      /* 向导内构建：看到 building=true 之后，等它结束再切完成态（避免旧状态误判）。 */
+      useEffect(() => {
+        if (!scopeOpen || scopeBuild !== 'running') return undefined;
+        if (indexInfo && indexInfo.building === true) { scopeBuildSeenRef.current = true; return undefined; }
+        if (!scopeBuildSeenRef.current) return undefined;
+        const phase = indexInfo && indexInfo.progress ? indexInfo.progress.phase : '';
+        if (phase === 'failed') setScopeBuild('failed');
+        else if (phase === 'canceled') setScopeBuild('canceled');
+        else if (phase === 'done' || (indexInfo && indexInfo.built === true)) setScopeBuild('done');
+        return undefined;
+      }, [scopeOpen, scopeBuild, indexInfo]);
+
+      /* 实时列表：把每次轮询到的「正在处理目录」累积起来，滚动显示更多。 */
+      useEffect(() => {
+        if (!scopeOpen || scopeBuild !== 'running' || !indexInfo) return undefined;
+        const list = Array.isArray(indexInfo.progress && indexInfo.progress.active) ? indexInfo.progress.active : [];
+        if (list.length === 0) return undefined;
+        setScopeTicker((prev) => {
+          const seen = new Set(prev.map((x) => x && x.dir));
+          const add = [];
+          for (const it of list) {
+            if (it && it.dir && !seen.has(it.dir)) {
+              seen.add(it.dir);
+              add.push({ dir: it.dir, files: it.files || 0 });
+            }
+          }
+          if (add.length === 0) return prev;
+          return [...add, ...prev].slice(0, 40);
+        });
+        return undefined;
+      }, [scopeOpen, scopeBuild, indexInfo]);
 
       const cancelIndex = useCallback(async () => {
         try {
@@ -5222,6 +5851,17 @@ h('button', {
       );
 
       const crumbParts = (activeTab?.path ?? '').split('/').filter(Boolean);
+      const indexFlagText = (status) => {
+        if (!status) return '';
+        if (status.indexed) return '已索引';
+        const reason = status.reason || '';
+        if (reason === 'no-index') return '未索引（尚未建立索引）';
+        if (reason === 'excluded') return '未索引（已排除）';
+        if (reason === 'not-code') return '未索引（非代码文件）';
+        if (reason === 'building') return '索引建立中';
+        if (reason === 'missing') return '未索引（不在当前索引）';
+        return '未索引';
+      };
       const body = h('div', { className: 'sl-body' },
         h('div', { className: 'sl-pane-hot left' },
           h('button', {
@@ -5352,6 +5992,10 @@ h('button', {
                   }, part),
                 )),
             ),
+            activeTab && fileIndexStatus ? h('span', {
+              className: 'sl-index-flag ' + (fileIndexStatus.indexed ? 'on' : 'off'),
+              title: '当前文件索引状态：' + indexFlagText(fileIndexStatus),
+            }, indexFlagText(fileIndexStatus)) : null,
           ),
           h('div', { className: 'sl-editor-wrap', 'data-wm': '代码窗' },
             h('div', {
@@ -5633,33 +6277,547 @@ h('button', {
       ),
       ) : null;
 
-      const indexConfirmDialog = indexConfirm ? h('div', {
+      /* ---- 索引范围向导（创建 / 刷新共用） ------------------------------ */
+      /* 部分选中：蓝色勾（无底色）；全选：蓝底白勾；未选：空框。 */
+      const scopeGlyph = (state) => (state.included || state.partial ? '✓' : '');
+      const humanBytes = (n) => {
+        let v = Number(n) || 0;
+        if (v <= 0) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        let i = 0;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+        return `${(i === 0 || v >= 10) ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+      };
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const formatDateTime = (ms) => {
+        const v = Number(ms) || 0;
+        if (v <= 0) return '';
+        const d = new Date(v);
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      };
+      const formatDuration = (ms) => {
+        const v = Math.max(0, Math.round(Number(ms) || 0));
+        if (v < 1000) return '不到 1 秒';
+        const s = Math.round(v / 1000);
+        if (s < 60) return `${s} 秒`;
+        const m = Math.floor(s / 60);
+        const rest = s % 60;
+        return rest > 0 ? `${m} 分 ${rest} 秒` : `${m} 分钟`;
+      };
+      const renderScopeEntries = (rel, depth) => {
+        const node = scopeNodes[rel];
+        if (!node || node.loading) {
+          return node && node.loading
+            ? h('div', { key: rel + ':loading', className: 'sl-scope-hint', style: { paddingLeft: (depth * 14 + 22) + 'px' } }, '加载中…')
+            : null;
+        }
+        if (node.error) {
+          return h('div', { key: rel + ':error', className: 'sl-scope-hint', style: { paddingLeft: (depth * 14 + 22) + 'px' } }, node.error);
+        }
+        return node.entries.map((entry) => {
+          const st = scopeState(entry.path);
+          const row = h('div', {
+            key: entry.path,
+            className: 'sl-scope-row' + (scopeJumpRel === entry.path ? ' target' : ''),
+            'data-scope-rel': entry.path,
+            style: { paddingLeft: (depth * 14) + 'px' },
+          },
+            entry.type === 'dir'
+              ? h('button', { type: 'button', className: 'sl-scope-twisty', title: '展开/收起', onClick: () => toggleScopeDir(entry.path) }, scopeOpenDirs[entry.path] ? '▾' : '▸')
+              : h('span', { className: 'sl-scope-twisty' }, ''),
+            h('button', {
+              type: 'button',
+              className: 'sl-scope-check' + (st.partial ? ' partial' : (st.included ? ' on' : '')),
+              title: st.included ? '点击排除（不参与索引）' : '点击加入索引',
+              onClick: () => toggleScopeNode(entry.path),
+            }, scopeGlyph(st)),
+            h('span', {
+              className: 'sl-scope-name' + (st.included ? '' : ' off'),
+              title: entry.path,
+              onClick: () => { if (entry.type === 'dir') toggleScopeDir(entry.path); },
+            }, entry.name + (entry.type === 'dir' ? '/' : '')),
+          );
+          if (entry.type === 'dir' && scopeOpenDirs[entry.path]) {
+            return h('div', { key: entry.path + ':wrap' }, row, renderScopeEntries(entry.path, depth + 1));
+          }
+          return row;
+        });
+      };
+
+      const scopeAiForm = scopeAiOpen ? h('div', { className: 'sl-scope-ai' },
+        h('textarea', {
+          className: 'sl-scope-ai-text',
+          rows: 3,
+          value: scopeAiText,
+          placeholder: '例如：排除所有驱动 / 排除除 x86 外的架构 / 排除文档和示例',
+          onChange: (event) => setScopeAiText(event.target.value),
+        }),
+        h('div', { className: 'sl-scope-ai-actions' },
+          h('button', { type: 'button', className: 'sl-btn', onClick: () => setScopeAiOpen(false) }, '取消'),
+          h('button', { type: 'button', className: 'sl-btn primary', disabled: scopeAiBusy, onClick: () => { void runScopeAi(); } }, scopeAiBusy ? '生成中…' : '生成'),
+        ),
+        scopeAiFallback ? h('div', { className: 'sl-scope-ai-preview' },
+          h('div', { className: 'sl-scope-ai-title' }, '未配置外部 AI：把这段交给 DSH 助手'),
+          h('textarea', { className: 'sl-scope-ai-text', rows: 5, readOnly: true, value: scopeAiFallback }),
+          h('div', { className: 'sl-scope-ai-actions' },
+            h('button', {
+              type: 'button', className: 'sl-btn',
+              onClick: async () => { try { await navigator.clipboard.writeText(scopeAiFallback); } catch { /* ignore */ } },
+            }, '复制提示词'),
+          ),
+          h('div', { className: 'sl-scope-ai-title' }, '把助手返回的 JSON 粘到这里：'),
+          h('textarea', {
+            className: 'sl-scope-ai-text', rows: 3, value: scopeAiPaste,
+            placeholder: '{"label":"...","exclude":["..."]}',
+            onChange: (event) => setScopeAiPaste(event.target.value),
+          }),
+          h('div', { className: 'sl-scope-ai-actions' },
+            h('button', { type: 'button', className: 'sl-btn primary', onClick: () => { void applyScopeAiPaste(); } }, '解析并应用'),
+          ),
+        ) : null,
+        scopeAiPreview ? h('div', { className: 'sl-scope-ai-preview' },
+          h('div', { className: 'sl-scope-ai-title' }, '建议排除（' + scopeAiPreview.candidate.exclude.length + ' 项）'),
+          h('ul', {}, scopeAiPreview.candidate.exclude.slice(0, 30).map((p) => h('li', { key: p }, p))),
+          scopeAiPreview.errors && scopeAiPreview.errors.length
+            ? h('div', { className: 'sl-scope-warn' }, '已忽略 ' + scopeAiPreview.errors.length + ' 条不存在/非法的路径')
+            : null,
+          h('div', { className: 'sl-scope-ai-actions' },
+            h('button', { type: 'button', className: 'sl-btn', onClick: () => setScopeAiPreview(null) }, '放弃'),
+            h('button', {
+              type: 'button', className: 'sl-btn primary',
+              onClick: async () => {
+                const ok = await saveScopePreset(scopeAiPreview.candidate.label, scopeAiPreview.candidate.exclude);
+                if (ok) {
+                  applyQuickExclude(scopeAiPreview.candidate.exclude);
+                  setScopeAiPreview(null);
+                  setScopeAiOpen(false);
+                }
+              },
+            }, '保存并应用'),
+          ),
+        ) : null,
+      ) : null;
+
+      const allKeeps = Array.from(new Set([...scopeIncludes, ...scopeSuspended]));
+      const bundleCovers = (rel) => allBundlePaths.some((p) => rel === p || rel.startsWith(p + '/'));
+      const everyButton = scopeButtons.concat(scopeCustom);
+      const allButtonsActive = everyButton.length > 0 && everyButton.every((b) => buttonIsActive(b));
+      const scopeIncludedCount = scopeStats ? (Number(scopeStats.included) || 0) : (Number(indexInfo && indexInfo.fileCount) || 0);
+      const scopeEstimateMs = (() => {
+        const perFile = (indexInfo && indexInfo.built && Number(indexInfo.elapsedMs) > 0 && Number(indexInfo.fileCount) > 0)
+          ? Number(indexInfo.elapsedMs) / Number(indexInfo.fileCount)
+          : (1000 / 120);
+        return Math.round(scopeIncludedCount * perFile);
+      })();
+      const scopeEstimateSuffix = (indexInfo && indexInfo.built && Number(indexInfo.elapsedMs) > 0)
+        ? '（上次用时 ' + formatDuration(Number(indexInfo.elapsedMs)) + '）'
+        : (indexInfo && indexInfo.built ? '（上次用时未知）' : '（首次创建）');
+      const toggleAllButtons = () => {
+        const paths = everyButton.flatMap((b) => (Array.isArray(b.exclude) ? b.exclude : []));
+        if (allButtonsActive) {
+          setScopeExcludes((prev) => prev.filter((p) => !paths.includes(p)));
+        } else {
+          setScopeExcludes((prev) => Array.from(new Set([...prev, ...paths])));
+        }
+      };
+
+      const scopeBuildFoot = scopeBuild ? h('div', { className: 'sl-scope-foot-right' },
+        scopeBuild === 'running'
+          ? h('button', {
+              type: 'button', className: 'sl-btn', disabled: indexCancelRequested === true,
+              onClick: () => { setIndexCancelRequested(true); void cancelIndex(); },
+            }, indexCancelRequested ? '正在取消…' : '取消索引')
+          : h('button', { type: 'button', className: 'sl-btn primary', onClick: () => setScopeOpen(false) }, '关闭'),
+      ) : null;
+
+      const renderScopeStatus = () => {
+        const prog = (indexInfo && indexInfo.progress) || {};
+        const phase = prog.phase || '';
+        const total = Number(prog.total) || 0;
+        const done = Number(prog.done) || 0;
+        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+        const elapsed = Number(prog.elapsedMs) || (prog.startedAt ? Date.now() - prog.startedAt : 0);
+        const remainMs = (total > 0 && done > 0 && elapsed > 0) ? (elapsed / done) * (total - done) : 0;
+        const runningState = scopeBuild === 'running';
+        const doneState = scopeBuild === 'done';
+        const canceledState = scopeBuild === 'canceled';
+        const stage = doneState ? 2 : (scopeBuild ? 1 : 0);
+
+        let title = '准备就绪';
+        let hint = '确认范围后，点击右下角「开始建立索引」。';
+        let barPct = 0;
+        let timeText = '';
+        let m1 = { v: '—', l: '文件索引' };
+        let m2 = { v: '—', l: '符号提取' };
+        let m3 = { v: '—', l: '引用分析' };
+        let listTitle = '正在处理';
+        let listEmpty = '等待开始…';
+        let rows = [];
+        let details = [];
+
+        if (runningState) {
+          const phaseName = { scan: '扫描文件', macros: '预扫描宏', parse: '解析符号', write: '写入索引' }[phase] || '准备';
+          title = phaseName + (total > 0 ? ' · ' + pct + '%' : '');
+          hint = {
+            scan: '正在遍历项目，找出所有代码文件…',
+            macros: '正在预扫描宏定义，供解析使用…',
+            parse: '正在用语法树解析符号和引用…',
+            write: '正在写入索引文件（此阶段不可取消）…',
+          }[phase] || '准备中…';
+          barPct = phase === 'scan' ? 18 : Math.max(3, pct);
+          timeText = '已用时 ' + formatDuration(elapsed);
+          rows = scopeTicker.slice(0, 40);
+          listEmpty = phase === 'scan' ? (prog.scanDir || '扫描中…') : '…';
+          const processed = phase === 'scan' ? Number(prog.found || 0) : done;
+          m1 = { v: Number(processed).toLocaleString('en-US'), l: phase === 'scan' ? '已找到文件' : '已处理文件' };
+          m2 = { v: total > 0 ? Number(total).toLocaleString('en-US') : '—', l: '总文件' };
+          m3 = { v: remainMs > 0 ? formatDuration(remainMs) : '—', l: '预计剩余' };
+        } else if (doneState) {
+          const files = Number(indexInfo && indexInfo.fileCount) || 0;
+          const symbols = Number(indexInfo && indexInfo.symbolCount) || 0;
+          const refs = Number(indexInfo && indexInfo.references) || 0;
+          const bytes = Number(indexInfo && indexInfo.binaryBytes) || 0;
+          const engine = indexInfo && indexInfo.engine === 'tree-sitter'
+            ? 'Tree-sitter'
+            : (indexInfo && indexInfo.engine ? '正则回退' : '—');
+          const took = formatDuration(Number(indexInfo && indexInfo.elapsedMs) || 0);
+          title = '索引建立完成';
+          hint = '索引已写入项目缓存，可以开始浏览了。';
+          barPct = 100;
+          timeText = '已用时 ' + took;
+          listTitle = '完成建立索引';
+          details = [
+            { pre: '', text: '已完成 文件索引：' + files.toLocaleString('en-US') + ' 个文件' },
+            { pre: '', text: '已完成 符号提取：' + symbols.toLocaleString('en-US') + ' 个符号' },
+            { pre: '', text: '已完成 引用分析：' + refs.toLocaleString('en-US') + ' 处引用' },
+            { pre: '', text: '已完成 索引建立：' + humanBytes(bytes) + ' · ' + took },
+            { pre: '', text: '已完成 平均每文件：' + (files > 0 ? (symbols / files).toFixed(1) : '—') + ' 个符号' },
+            { pre: '', text: '解析引擎：' + engine },
+          ];
+          m1 = { v: files.toLocaleString('en-US'), l: '文件索引' };
+          m2 = { v: symbols.toLocaleString('en-US'), l: '符号提取' };
+          m3 = { v: refs.toLocaleString('en-US'), l: '引用分析' };
+        } else if (canceledState || scopeBuild === 'failed') {
+          title = canceledState ? '已取消' : '建立失败';
+          hint = canceledState ? '索引没有变化。' : '详情见 Host 日志。';
+          timeText = '已用时 ' + formatDuration(elapsed);
+          listTitle = '结果';
+          listEmpty = canceledState ? '索引没有变化。' : '请查看 Host 日志。';
+        }
+
+        const pctLabel = (runningState && total === 0)
+          ? '扫描中'
+          : (Math.max(0, Math.min(100, Math.round(barPct))) + '%');
+        return h('div', { className: 'sl-scope-status-body' },
+          h('div', { className: 'sl-scope-status-head' },
+            h('span', { className: 'sl-scope-status-phase' }, title),
+            h('span', { className: 'sl-scope-status-time' }, timeText),
+          ),
+          h('div', { className: 'sl-scope-status-hint' }, hint),
+          h('div', { className: 'sl-scope-progress-box' },
+            h('div', { className: 'sl-scope-progress-head' },
+              h('span', {}, '进度'),
+              h('span', {}, pctLabel),
+            ),
+            h('div', { className: 'sl-scope-bar' },
+              h('div', { className: 'sl-scope-bar-fill', style: { width: Math.max(0, Math.min(100, barPct)) + '%' } }),
+            ),
+          ),
+          h('div', { className: 'sl-scope-status-line' },
+            (scopeBuild && !runningState)
+              ? (() => {
+                  const t = total > 0 ? total : (Number(indexInfo && indexInfo.fileCount) || 0);
+                  const f = total > 0 ? done : t;
+                  return t > 0
+                    ? ('已处理 ' + Number(f).toLocaleString('en-US') + ' / ' + Number(t).toLocaleString('en-US') + ' 个文件'
+                        + (doneState ? ' · 100%' : ''))
+                    : '';
+                })()
+              : '',
+          ),
+          h('div', { className: 'sl-scope-metrics' },
+            h('div', { className: 'sl-scope-metric' },
+              h('div', { className: 'sl-scope-metric-value' }, m1.v),
+              h('div', { className: 'sl-scope-metric-label' }, m1.l)),
+            h('div', { className: 'sl-scope-metric' },
+              h('div', { className: 'sl-scope-metric-value' }, m2.v),
+              h('div', { className: 'sl-scope-metric-label' }, m2.l)),
+            h('div', { className: 'sl-scope-metric' },
+              h('div', { className: 'sl-scope-metric-value' }, m3.v),
+              h('div', { className: 'sl-scope-metric-label' }, m3.l)),
+          ),
+          h('div', { className: 'sl-scope-active-box' + (details.length > 0 ? ' centered' : '') },
+            details.length > 0
+              ? h('div', { className: 'sl-scope-done-lines' },
+                  h('div', { className: 'sl-scope-done-title' }, listTitle),
+                  details.map((it, i) => h('div', { key: 'd' + i, className: 'sl-scope-done-line' },
+                    it.pre ? h('span', { className: 'sl-scope-done-pre' }, it.pre + ' ') : null,
+                    it.text,
+                  )))
+              : h('div', { className: 'sl-scope-rows' },
+                  h('div', { className: 'sl-scope-active-title' }, listTitle),
+                  rows.length > 0
+                    ? rows.map((a, i) => h('div', {
+                        key: 'a' + i,
+                        className: 'sl-scope-build-dir' + (i === 0 && runningState ? ' live' : ''),
+                      }, '› ' + (a.dir || '') + (a.files ? '（' + a.files + '）' : '')))
+                    : h('div', { className: 'sl-scope-build-dir' }, listEmpty)),
+          ),
+          h('div', { className: 'sl-scope-trail' },
+            ['预备', '正在建立索引', '索引建立完成'].map((label, i) => h('span', { key: 't' + i, className: 'sl-scope-trail-item' },
+              i > 0 ? h('span', { className: 'sl-scope-trail-arrow' }, '→') : null,
+              h('span', { className: 'sl-scope-trail-step' + (i < stage ? ' done' : (i === stage ? ' active' : ' future')) }, label),
+            )),
+          ),
+        );
+      };
+
+      const startScopeDrag = (event) => {
+        if (event.button !== 0) return;
+        if (event.target && event.target.closest && event.target.closest('button')) return;
+        event.preventDefault();
+        const panel = event.currentTarget.closest('.sl-scope');
+        const rect = panel ? panel.getBoundingClientRect() : { width: 800, height: 600 };
+        const startX = event.clientX;
+        const startY = event.clientY;
+        const baseX = scopePos.x;
+        const baseY = scopePos.y;
+        const move = (next) => {
+          const maxX = Math.max(12, window.innerWidth - rect.width - 12);
+          const maxY = Math.max(52, window.innerHeight - rect.height - 12);
+          setScopePos({
+            x: Math.min(Math.max(12, baseX + next.clientX - startX), maxX),
+            y: Math.min(Math.max(52, baseY + next.clientY - startY), maxY),
+          });
+        };
+        const up = () => {
+          window.removeEventListener('mousemove', move);
+          window.removeEventListener('mouseup', up);
+        };
+        window.addEventListener('mousemove', move);
+        window.addEventListener('mouseup', up);
+      };
+
+      const scopeDialog = scopeOpen ? h('div', {
         className: 'sl-overlay',
         role: 'presentation',
         onMouseDown: (event) => {
-          if (event.target === event.currentTarget) setIndexConfirm(false);
+          if (event.target === event.currentTarget) setScopeOpen(false);
         },
       },
-      h('div', { className: 'sl-about', role: 'dialog', 'aria-modal': 'true', 'aria-label': '刷新索引' },
-        h('div', { className: 'sl-about-head' },
-          h('div', { className: 'sl-about-brand', style: { fontSize: '17px' } }, '刷新索引'),
-          h('button', {
-            type: 'button', className: 'sl-icon-btn', title: '关闭',
-            onClick: () => setIndexConfirm(false),
-          }, h(Icon, { name: 'close', size: 14 })),
+      h('div', {
+        className: 'sl-scope', role: 'dialog', 'aria-modal': 'true', 'aria-label': '索引范围',
+        style: { left: scopePos.x + 'px', top: scopePos.y + 'px' },
+      },
+        h('div', { className: 'sl-scope-head sl-scope-drag', onMouseDown: startScopeDrag },
+          h('div', { className: 'sl-scope-title' }, (indexInfo?.built ? '刷新索引' : '创建索引') + ' — 选择范围'),
+          h('div', { className: 'sl-scope-step' }, '步骤 ' + scopeStep + '/2'),
+          h('button', { type: 'button', className: 'sl-icon-btn', title: '关闭', onClick: () => setScopeOpen(false) }, h(Icon, { name: 'close', size: 14 })),
         ),
-        h('p', { className: 'sl-about-lead' },
-          `将重新解析 ${Number(indexInfo?.fileCount || 0).toLocaleString('en-US')} 个文件`
-          + `（上次用时约 ${Math.max(1, Math.round(Number(indexInfo?.elapsedMs || 0) / 1000))} 秒）。`),
-        h('p', { className: 'sl-about-note' }, '索引期间软件仍可使用；最后的写入阶段不能取消。'),
-        h('div', { className: 'sl-about-actions' },
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => setIndexConfirm(false) }, '取消'),
-          h('button', {
-            type: 'button', className: 'sl-btn primary',
-            onClick: () => { setIndexConfirm(false); void startIndex(true); },
-          }, '开始刷新'),
+        scopeError ? h('div', { className: 'sl-scope-error' }, scopeError) : null,
+        scopeStep === 1 ? h('div', { className: 'sl-scope-body' },
+          h('div', { className: 'sl-scope-tree' },
+            h('div', { className: 'sl-scope-tree-head' },
+              h('input', {
+                className: 'sl-scope-search',
+                placeholder: '搜索目录（空格分隔多关键字）',
+                value: scopeQuery,
+                onChange: (event) => setScopeQuery(event.target.value),
+              }),
+              h('button', { type: 'button', className: 'sl-link-btn', onClick: () => setScopeExcludes([]) }, '全选'),
+            ),
+            scopeQuery.trim() !== '' ? h('div', { className: 'sl-scope-find' },
+              scopeFindPending
+                ? h('div', { className: 'sl-scope-hint' }, '搜索中…')
+                : scopeFindResults.length === 0
+                  ? h('div', { className: 'sl-scope-hint' }, '没有匹配的目录')
+                  : scopeFindResults.slice(0, 100).map((it) => h('button', {
+                      key: it.path, type: 'button', className: 'sl-scope-find-row',
+                      title: it.path, onClick: () => expandScopeTo(it.path),
+                    }, it.path)),
+            ) : null,
+            h('div', { className: 'sl-scope-tree-body' }, renderScopeEntries('', 0)),
+          ),
+          h('div', { className: 'sl-scope-side' },
+            h('div', { className: 'sl-scope-detect' }, scopeDetect ? ('识别为：' + scopeDetect.label) : '未识别项目类型'),
+            h('div', { className: 'sl-scope-section' },
+              h('div', { className: 'sl-scope-section-head' },
+                h('span', {}, '排除'),
+                everyButton.length > 0 ? h('button', {
+                  type: 'button', className: 'sl-link-btn',
+                  onClick: toggleAllButtons,
+                }, allButtonsActive ? '全不选' : '全选') : null,
+              ),
+              h('div', { className: 'sl-scope-quick-btns' },
+                scopeButtons.map((b) => h('button', {
+                  key: 'b:' + b.id, type: 'button',
+                  className: 'sl-chip' + (buttonIsActive(b) ? ' on' : ''),
+                  title: (b.exclude || []).join(', '),
+                  onClick: () => toggleButton(b),
+                }, b.label)),
+              ),
+              h('div', { className: 'sl-scope-custom-row' },
+                scopeCustom.map((b) => h('span', { key: 'c:' + b.id, className: 'sl-scope-btnwrap' },
+                  h('button', {
+                    type: 'button', className: 'sl-chip custom' + (buttonIsActive(b) ? ' on' : ''),
+                    title: (b.exclude || []).join(', '),
+                    onClick: () => toggleButton(b),
+                  }, b.label),
+                  h('button', { type: 'button', className: 'sl-scope-btnx', title: '删除此排除按钮', onClick: () => { void deleteCustomButton(b); } }, '×'),
+                )),
+              ),
+            ),
+            h('div', { className: 'sl-scope-section' },
+              h('div', { className: 'sl-scope-section-head' }, h('span', {}, '添加排除')),
+              h('div', { className: 'sl-scope-save' },
+                h('input', {
+                  className: 'sl-scope-save-input',
+                  placeholder: '先在上方树里取消勾选，再给这组排除起名',
+                  value: scopeSaveLabel,
+                  onChange: (event) => setScopeSaveLabel(event.target.value),
+                }),
+                h('button', {
+                  type: 'button', className: 'sl-btn',
+                  disabled: scopeManual.length === 0,
+                  onClick: () => { void addExcludeButton(); },
+                }, '手工添加排除'),
+                h('button', {
+                  type: 'button', className: 'sl-btn',
+                  onClick: () => setScopeAiOpen((v) => !v),
+                }, scopeAiOpen ? '收起 AI 生成' : 'AI生成排除'),
+              ),
+              h('div', { className: 'sl-scope-pending' },
+                scopeManual.length > 0 ? h('div', { className: 'sl-scope-chips' },
+                  scopeManual.map((p) => h('span', { key: 'x:' + p, className: 'sl-chip pending', title: p }, p)),
+                ) : null,
+              ),
+              scopeHidden.length > 0 ? h('div', { className: 'sl-scope-restore' },
+                h('button', { type: 'button', className: 'sl-btn', onClick: () => { void restoreBuiltinButtons(); } }, '恢复内置排除（' + scopeHidden.length + '）'),
+              ) : null,
+              scopeAiForm,
+            ),
+
+            h('div', { className: 'sl-scope-section keep' },
+              h('div', { className: 'sl-scope-section-head' }, '自定义保留'),
+              (scopeKeepBundles.length === 0 && allKeeps.length === 0)
+                ? h('span', { className: 'sl-scope-hint' }, '暂无')
+                : h('div', { className: 'sl-scope-chips' },
+                    scopeKeepBundles.map((b) => {
+                      const off = scopeBundlesOff.includes(b.id);
+                      const paths = Array.isArray(b.keep) ? b.keep : [];
+                      return h('span', {
+                        key: 'b:' + b.id,
+                        className: 'sl-chip keep bundle' + (off ? ' off' : ' on'),
+                        title: (off ? '点击：恢复保留' : '点击：本次不保留') + '\n' + b.label + '\n' + paths.join('\n'),
+                        onClick: () => toggleBundle(b.id),
+                      },
+                        h('span', { className: 'sl-scope-keep-label' }, b.label),
+                        h('span', { className: 'sl-scope-bundle-count' }, String(paths.length)),
+                        h('button', {
+                          type: 'button', className: 'sl-scope-keep-x', title: '删除这个自定义保留',
+                          onClick: (event) => { event.stopPropagation(); void deleteKeepBundle(b); },
+                        }, '×'),
+                      );
+                    }),
+                    allKeeps.map((p) => {
+                      const on = scopeIncludes.includes(p);
+                      return h('span', {
+                        key: 'k:' + p,
+                        className: 'sl-chip keep' + (on ? ' on' : ' off'),
+                        title: (on ? '点击：本次不保留' : '点击：恢复保留') + '\n' + p,
+                        onClick: () => toggleKeep(p),
+                      },
+                        h('span', { className: 'sl-scope-keep-label' }, p),
+                        h('button', {
+                          type: 'button', className: 'sl-scope-keep-x', title: '删除保留按钮（不改变当前选择）',
+                          onClick: (event) => { event.stopPropagation(); removeKeepForever(p); },
+                        }, '×'),
+                      );
+                    }),
+                  ),
+            ),
+            h('div', { className: 'sl-scope-section keep' },
+              h('div', { className: 'sl-scope-section-head inline sl-scope-temp-head' },
+                h('div', { className: 'sl-scope-temp-head-left' },
+                  h('span', {}, '临时保留'),
+                  h('span', { className: 'sl-scope-section-note' }, '点击按钮可添加或取消自定义保留区'),
+                ),
+                h('div', { className: 'sl-scope-temp-head-right' },
+                  h('input', {
+                    type: 'text', className: 'sl-scope-keep-name', value: scopeKeepName,
+                    placeholder: '自定义保留名', spellCheck: false, 'aria-label': '自定义保留名',
+                    onChange: (event) => setScopeKeepName(event.target.value),
+                    onKeyDown: (event) => {
+                      if (event.key === 'Enter') { event.preventDefault(); void addKeepBundle(); }
+                    },
+                  }),
+                  h('button', {
+                    type: 'button', className: 'sl-btn primary sl-scope-keep-all',
+                    disabled: scopeKeepName.trim() === '',
+                    title: scopeKeepName.trim() === '' ? '先输入自定义保留名' : '把全部临时保留合并成一个自定义按钮',
+                    onClick: () => { void addKeepBundle(); },
+                  }, '全部自定义保留'),
+                ),
+              ),
+              visibleTemp.length === 0
+                ? h('div', { className: 'sl-scope-keep-empty' })
+                : h('div', { className: 'sl-scope-chips' },
+                    visibleTemp.map((p) => {
+                      const promoted = scopeIncludes.includes(p) || scopeSuspended.includes(p) || bundleCovers(p);
+                      return h('span', {
+                        key: 't:' + p,
+                        className: 'sl-chip keep temp' + (promoted ? ' promoted' : ''),
+                        title: (promoted ? '点击：取消自定义保留' : '点击：添加到自定义保留区') + '\n' + p,
+                        onClick: () => toggleTempPromote(p),
+                      },
+                        h('span', { className: 'sl-scope-keep-label' }, p),
+                      );
+                    }),
+                  ),
+            ),
+          ),
+        ) : h('div', { className: 'sl-scope-body single' },
+          h('div', { className: 'sl-scope-card summary' },
+            h('div', { className: 'sl-scope-summary-main' }, '将索引 ' + (scopeStats ? Number(scopeStats.included).toLocaleString('en-US') : '…') + ' 个文件'
+              + (scopeStats && scopeStats.excluded > 0 ? ('，排除 ' + Number(scopeStats.excluded).toLocaleString('en-US') + ' 个') : '')
+              + '。预估用时 ' + formatDuration(scopeEstimateMs) + scopeEstimateSuffix),
+            scopeStats && scopeStats.truncated ? h('div', { className: 'sl-scope-warn' }, '注意：文件数超过上限，部分文件可能未纳入。') : null,
+          ),
+          h('div', { className: 'sl-scope-card status' }, renderScopeStatus()),
         ),
-      )) : null;
+        h('div', { className: 'sl-scope-foot' },
+          scopeBuild ? scopeBuildFoot
+          : scopeStep === 1
+            ? h('div', { className: 'sl-scope-foot-right' },
+                h('button', { type: 'button', className: 'sl-btn', onClick: () => setScopeOpen(false) }, '取消'),
+                h('button', { type: 'button', className: 'sl-btn primary', onClick: () => setScopeStep(2) }, '下一步'),
+              )
+            : h('div', { className: 'sl-scope-foot-right' },
+                h('button', { type: 'button', className: 'sl-btn', onClick: () => setScopeStep(1) }, '上一步'),
+                h('button', {
+                  type: 'button', className: 'sl-btn primary',
+                  onClick: () => {
+                    scopeBuildSeenRef.current = false;
+                    setScopeTicker([]);
+                    setScopeBuild('running');
+                    void startIndex(true, {
+                      excludes: scopeExcludes, includes: scopeIncludes, temp: visibleTemp, silent: scopeSilent,
+                      bundlePaths: activeBundlePaths,
+                    }, { keepDialog: true });
+                  },
+                }, '开始建立索引'),
+              ),
+        ),
+        h('div', { className: 'sl-scope-footinfo' },
+          h('span', {}, indexInfo && indexInfo.built
+            ? '当前索引：' + humanBytes(indexInfo.binaryBytes)
+            : '当前索引：尚未建立'),
+          indexInfo && indexInfo.indexPath
+            ? h('span', { className: 'sl-scope-path', title: indexInfo.indexPath }, '· ' + indexInfo.indexPath)
+            : null,
+        ),
+      ),
+      ) : null;
 
       const hostVersions = rootInfo?.versions ?? {};
       const chromiumVersion = hostVersions.chrome
@@ -6352,7 +7510,7 @@ h('button', {
             status,
           ),
           indexPanel,
-          indexConfirmDialog,
+          scopeDialog,
           about,
           projectPanel,
           projectMenu,
@@ -6612,6 +7770,8 @@ h('button', {
             },
             onOpen: (hit) => {
               if (hit?.file) {
+                /* 双击打开：先关掉结果窗，回到主代码窗的对应文件/位置。 */
+                closeResultWindow();
                 void openFileAt(hit.file, hit.line, {
                   column: hit.column,
                   word: hit.word || (resultWin?.kind === 'find' ? (resultWin?.word || '') : ''),

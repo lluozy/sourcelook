@@ -1075,7 +1075,14 @@
                 );
               }),
       ),
-      h('div', { className: 'sl-rw-code' },
+      h('div', {
+        className: 'sl-rw-code',
+        /* 在下面预览代码的框里双击：立刻关闭结果窗，回主代码窗到当前预览的位置。 */
+        onDoubleClick: () => {
+          if (!preview?.file) return;
+          onOpen({ file: preview.file, line: previewLine, column: 0, word });
+        },
+      },
         h('div', { className: 'sl-rw-codehead', title: preview ? `${preview.file}:${previewLine}` : '' },
           preview ? `${preview.file}:${previewLine}` : '点击上面的位置，这里显示对应代码。'),
         h('div', { className: 'sl-rw-codeview', ref: codeRef },

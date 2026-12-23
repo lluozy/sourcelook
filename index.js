@@ -20,6 +20,7 @@ const require = createRequire(import.meta.url);
 const svc = require('./host/fs-service.js');
 const gitSvc = require('./host/git-service.js');
 const ai = require('./host/ai-service.js');
+const scopePresets = require('./host/scope-presets.js');
 
 let electronApi = null;
 const getElectron = () => {
@@ -527,6 +528,14 @@ export function apply(ctx, config = {}) {
       sendJson(res, 200, svc.indexState());
       return;
     }
+    /* 当前文件是否建立了索引（面包屑旁的标记）。 */
+    if (req.method === 'GET' && subpath === '/index/file-status') {
+      await ensureProject(root);
+      const pathParam = String(url.searchParams.get('path') || '');
+      const status = await svc.indexFileStatus(root, pathParam);
+      sendJson(res, 200, { ok: true, ...status });
+      return;
+    }
     if (req.method === 'POST' && subpath === '/index/build') {
       DIAG.indexBuild += 1;
       await ensureProject(root);
@@ -535,14 +544,244 @@ export function apply(ctx, config = {}) {
         sendJson(res, 200, { started: false, state });
         return;
       }
-      const job = svc.buildIndexNow(() => {});
+      let body = null;
+      try { body = await readJson(req); } catch { body = null; }
+      const hasScope = body !== null
+        && (Array.isArray(body.excludes) || Array.isArray(body.includes)
+          || Array.isArray(body.temp) || Array.isArray(body.silent)
+          || Array.isArray(body.bundlePaths));
+      let scopeOptions;
+      let bundlePaths = [];
+      if (hasScope) {
+        scopeOptions = {
+          excludes: Array.isArray(body.excludes) ? body.excludes : [],
+          includes: Array.isArray(body.includes) ? body.includes : [],
+          temp: Array.isArray(body.temp) ? body.temp : [],
+          /* 已删除按钮但仍保留的路径：不进按钮列表，但建索引时算 include。 */
+          silent: Array.isArray(body.silent) ? body.silent : [],
+        };
+        /* 命名自定义保留的路径只参与本次构建，定义存在全局 keep bundles 里。 */
+        bundlePaths = Array.isArray(body.bundlePaths) ? body.bundlePaths : [];
+        /* 记住这次选择：下次「刷新索引」时向导直接带出来。只读项目写失败就忽略。 */
+        try { await svc.saveScope(root, scopeOptions); } catch { /* read-only root */ }
+      } else {
+        scopeOptions = await svc.loadScope(root);
+      }
+      const buildOptions = {
+        excludes: Array.isArray(scopeOptions.excludes) ? scopeOptions.excludes : [],
+        includes: Array.from(new Set([
+          ...(Array.isArray(scopeOptions.includes) ? scopeOptions.includes : []),
+          ...(Array.isArray(scopeOptions.temp) ? scopeOptions.temp : []),
+          ...(Array.isArray(scopeOptions.silent) ? scopeOptions.silent : []),
+          ...bundlePaths,
+        ])),
+      };
+      const job = svc.buildIndexNow(() => {}, buildOptions);
       job.catch((error) => console.error('[sourcelook] index build failed:', error));
-      sendJson(res, 202, { started: true, state: svc.indexState() });
+      sendJson(res, 202, { started: true, state: svc.indexState(), scope: scopeOptions });
       return;
     }
     if (req.method === 'POST' && subpath === '/index/cancel') {
       await ensureProject(root);
       sendJson(res, 200, svc.cancelBuild());
+      return;
+    }
+    /* 索引范围向导：已存范围 + 项目识别 + 快捷排除按钮。 */
+    if (req.method === 'GET' && subpath === '/index/scope') {
+      await ensureProject(root);
+      let detect;
+      try { detect = await scopePresets.detectProfile(root); }
+      catch { detect = { profileId: '', label: '未识别', confidence: 0 }; }
+      const scope = await svc.loadScope(root);
+      const lists = await scopePresets.listForRoot(root, detect);
+      sendJson(res, 200, {
+        ok: true, root, scope, detect,
+        buttons: lists.buttons, custom: lists.custom, hidden: lists.hidden,
+        /* 保留区：该类型项目的全局保留项，打开任何同类项目都带出来。 */
+        keeps: scopePresets.keepsFor(detect && detect.profileId),
+        keepBundles: scopePresets.bundlesFor(detect && detect.profileId),
+      });
+      return;
+    }
+    /* 向导里的目录搜索（只遍历目录）。 */
+    if (req.method === 'GET' && subpath === '/index/scope/find') {
+      await ensureProject(root);
+      const q = String(url.searchParams.get('q') || '').trim();
+      const items = q === '' ? [] : await svc.scopeFindDirs(root, q);
+      sendJson(res, 200, { ok: true, items });
+      return;
+    }
+    /* 保存保留区（全局、按项目类型）。 */
+    if (req.method === 'POST' && subpath === '/index/keeps') {
+      const body = await readJson(req);
+      const kept = scopePresets.saveKeeps(String(body?.profileId || ''), body?.keeps);
+      sendJson(res, 200, { ok: true, keeps: kept });
+      return;
+    }
+    /* 命名自定义保留（多个临时保留合并成一个按钮）。 */
+    if (req.method === 'POST' && subpath === '/index/keeps/bundles') {
+      const body = await readJson(req);
+      try {
+        const bundle = scopePresets.saveBundle({
+          profileId: String(body?.profileId || ''),
+          label: body?.label,
+          keep: body?.keep,
+        });
+        sendJson(res, 200, { ok: true, bundle });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: String((error && error.message) || error) });
+      }
+      return;
+    }
+    if (req.method === 'POST' && subpath === '/index/keeps/bundles/update') {
+      const body = await readJson(req);
+      const result = scopePresets.updateBundle(String(body?.id || ''), body?.keep);
+      sendJson(res, 200, result);
+      return;
+    }
+    if (req.method === 'POST' && subpath === '/index/keeps/bundles/delete') {
+      const body = await readJson(req);
+      sendJson(res, 200, { ok: true, ...scopePresets.deleteBundle(String(body?.id || '')) });
+      return;
+    }
+    /* 预览统计：将索引 / 已排除 的文件数（只数代码文件，与索引口径一致）。 */
+    if (req.method === 'POST' && subpath === '/index/scope/stats') {
+      await ensureProject(root);
+      const body = await readJson(req);
+      const stats = await svc.scopeStats(root, {
+        excludes: Array.isArray(body?.excludes) ? body.excludes : [],
+        includes: Array.isArray(body?.includes) ? body.includes : [],
+      });
+      sendJson(res, 200, { ok: true, ...stats });
+      return;
+    }
+    /* 保存用户自定义快捷排除（全局；校验路径真实存在）。 */
+    if (req.method === 'POST' && subpath === '/index/presets') {
+      await ensureProject(root);
+      const body = await readJson(req);
+      const remote = /^[^\\/@]+@[^:/]+:/.test(String(root));
+      const check = await scopePresets.validateExclude(root, body?.exclude, { skipCheck: remote });
+      if (check.errors.length > 0) {
+        sendJson(res, 400, { ok: false, error: 'invalid_paths', errors: check.errors, exclude: check.ok });
+        return;
+      }
+      try {
+        const saved = scopePresets.saveCustom({
+          label: body?.label,
+          profileId: body?.profileId,
+          detect: body?.detect,
+          exclude: check.ok,
+        });
+        sendJson(res, 200, { ok: true, preset: saved });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: String((error && error.message) || error) });
+      }
+      return;
+    }
+    /* 删除 / 隐藏内置按钮 / 一键恢复内置按钮。 */
+    if (req.method === 'POST' && subpath === '/index/presets/delete') {
+      const body = await readJson(req);
+      const result = scopePresets.deleteCustom(String(body?.id || ''));
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+    if (req.method === 'POST' && subpath === '/index/presets/hide') {
+      const body = await readJson(req);
+      const hidden = scopePresets.hideBuiltin(String(body?.profileId || ''), String(body?.id || ''));
+      sendJson(res, 200, { ok: true, hidden });
+      return;
+    }
+    if (req.method === 'POST' && subpath === '/index/presets/restore') {
+      const body = await readJson(req);
+      const hidden = scopePresets.restoreBuiltins(String(body?.profileId || ''));
+      sendJson(res, 200, { ok: true, hidden });
+      return;
+    }
+    /* AI 生成快捷排除：模板 + 项目指纹 → 校验路径真实存在 → 返回候选（不落盘）。 */
+    if (req.method === 'POST' && subpath === '/index/presets/ai') {
+      await ensureProject(root);
+      const body = await readJson(req);
+      const request = String(body?.request || '').trim();
+      if (request === '') {
+        sendJson(res, 400, { ok: false, error: '请先写清楚想一键排除什么。' });
+        return;
+      }
+      let detect;
+      try { detect = await scopePresets.detectProfile(root); }
+      catch { detect = { profileId: '', label: '未识别' }; }
+      const fp = await scopePresets.fingerprint(root);
+      const prompt = scopePresets.buildAiPrompt(detect.label, fp, request);
+      /* 未配置外部 AI 时不再抛 502：把提示词交回界面，由 DSH 助手完成后再粘回解析。 */
+      if (!body || typeof body.baseUrl !== 'string' || body.baseUrl.trim() === '') {
+        sendJson(res, 200, { ok: false, code: 'ai_unavailable', prompt, detect });
+        return;
+      }
+      let content = '';
+      try {
+        const reply = await ai.chat({
+          baseUrl: body.baseUrl,
+          apiKey: body.apiKey,
+          model: body.model,
+          system: '你是严谨的项目结构助手，只输出严格 JSON。',
+          messages: [{ role: 'user', content: prompt }],
+        });
+        content = reply.content;
+      } catch (error) {
+        sendJson(res, 200, {
+          ok: false, code: 'ai_error',
+          error: String((error && error.message) || error),
+          prompt, detect,
+        });
+        return;
+      }
+      let parsed;
+      try { parsed = scopePresets.parseAiJson(content); }
+      catch {
+        sendJson(res, 200, {
+          ok: false, code: 'ai_parse', prompt, detect,
+          raw: String(content || '').slice(0, 400),
+        });
+        return;
+      }
+      const remote = /^[^\\/@]+@[^:/]+:/.test(String(root));
+      const check = await scopePresets.validateExclude(root, parsed.exclude, { skipCheck: remote });
+      sendJson(res, 200, {
+        ok: true,
+        candidate: {
+          label: parsed.label || request.slice(0, 40),
+          exclude: check.ok,
+          profileId: detect.profileId || '',
+        },
+        errors: check.errors,
+        detect,
+      });
+      return;
+    }
+    /* 解析用户从 DSH 助手粘回的 JSON（不依赖外部 AI）。 */
+    if (req.method === 'POST' && subpath === '/index/presets/parse') {
+      await ensureProject(root);
+      const body = await readJson(req);
+      let parsed;
+      try { parsed = scopePresets.parseAiJson(String(body?.text || '')); }
+      catch {
+        sendJson(res, 200, { ok: false, code: 'ai_parse', error: '粘贴的内容里没有可解析的 JSON。' });
+        return;
+      }
+      let detect;
+      try { detect = await scopePresets.detectProfile(root); }
+      catch { detect = { profileId: '', label: '未识别' }; }
+      const remote = /^[^\\/@]+@[^:/]+:/.test(String(root));
+      const check = await scopePresets.validateExclude(root, parsed.exclude, { skipCheck: remote });
+      sendJson(res, 200, {
+        ok: true,
+        candidate: {
+          label: parsed.label || '快捷项',
+          exclude: check.ok,
+          profileId: detect.profileId || '',
+        },
+        errors: check.errors,
+        detect,
+      });
       return;
     }
     /* 局部变量作用域预热：只排队，后台在 worker 里解析，绝不等它。 */

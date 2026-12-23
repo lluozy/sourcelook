@@ -123,7 +123,7 @@ https://gitee.com/luozy-src/sourcelook/releases
 解压后会得到一个 `SourceLook-<版本>` 文件夹，这**就是插件目录**。放到一个固定的位置，例如：
 
 ```text
-D:\tools\SourceLook-1.5.189\
+D:\tools\SourceLook-1.5.190\
 ```
 
 如果暂时没有 Release，才用仓库页的 **克隆/下载 → 下载 ZIP** 下载源码包；解压后的根目录同样有 `package.json`。
@@ -133,7 +133,7 @@ D:\tools\SourceLook-1.5.189\
 插件目录就是包含 `package.json` 的那一层。正确结构类似：
 
 ```text
-D:\tools\SourceLook-1.5.189\
+D:\tools\SourceLook-1.5.190\
   package.json
   index.js
   client.js
@@ -150,10 +150,10 @@ D:\tools\SourceLook-1.5.189\
 在 DSH 的聊天框里直接说：
 
 ```text
-用 plugin_manager 安装本地插件：action=install_bundle，target=D:\tools\SourceLook-1.5.189
+用 plugin_manager 安装本地插件：action=install_bundle，target=D:\tools\SourceLook-1.5.190
 ```
 
-也可以说“帮我安装这个本地 DSH 插件，目录是 `D:\tools\SourceLook-1.5.189`”，DSH 会调用 `plugin_manager` 完成安装。
+也可以说“帮我安装这个本地 DSH 插件，目录是 `D:\tools\SourceLook-1.5.190`”，DSH 会调用 `plugin_manager` 完成安装。
 安装会执行插件代码，DSH 可能要求你确认 **Full access / 批准一次**。
 
 安装完成后：

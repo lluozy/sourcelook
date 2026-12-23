@@ -1377,8 +1377,60 @@ async function autoDeriveAfterBuild(root) {
   return log;
 }
 
-async function buildIndex(root) {
+/* ---- 索引范围（只影响索引；文件树 / Ctrl+O / grep 如常） --------------------
+   excludes / includes 都是项目相对路径。更具体的一端胜出：
+   文件 rel 若被某条 exclude 前缀覆盖，且该前缀比任何覆盖它的 include 更深，
+   就不进索引。这样「一键排除 drivers」之后，再把 drivers/net/ethernet/intel
+   勾回来仍然有效（include 更深 → 放行）。 */
+function scopeNormalizeRel(value) {
+  if (typeof value !== 'string') return '';
+  let s = value.replace(/\\/g, '/').trim();
+  while (s.startsWith('./')) s = s.slice(2);
+  s = s.replace(/\/+$/, '');
+  if (s === '' || s === '.' || s.startsWith('/') || /^[a-zA-Z]:/.test(s)) return '';
+  const parts = s.split('/');
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) return '';
+  return parts.join('/');
+}
+function scopeList(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of value) {
+    const rel = scopeNormalizeRel(raw);
+    if (rel !== '' && !seen.has(rel)) { seen.add(rel); out.push(rel); }
+  }
+  return out;
+}
+/* rel 命中的最深前缀长度；没命中返回 -1。 */
+function scopeHitDepth(rel, list) {
+  let best = -1;
+  for (const p of list) {
+    if (rel === p || rel.startsWith(p + '/')) {
+      if (p.length > best) best = p.length;
+    }
+  }
+  return best;
+}
+function scopeExcludes(rel, excludes, includes) {
+  if (excludes.length === 0) return false;
+  /* `.*` = 排除所有点开头的目录（.git/.github/...）。索引 tree 本来就会跳过
+     点目录，这个标记主要用于把「非源码目录」显式记进范围配置。 */
+  if (excludes.indexOf('.*') >= 0) {
+    const segs = rel.split('/');
+    for (let i = 0; i < segs.length; i += 1) {
+      if (segs[i].startsWith('.')) return true;
+    }
+  }
+  const ex = scopeHitDepth(rel, excludes);
+  if (ex < 0) return false;
+  return ex > scopeHitDepth(rel, includes);
+}
+
+async function buildIndex(root, options) {
   const t0 = Date.now();
+  const excludes = scopeList(options && options.excludes);
+  const includes = scopeList(options && options.includes);
   const { tree, truncated } = await buildTree(
     root,
     (dir, found) => reportScan(root, dir, found),
@@ -1388,7 +1440,12 @@ async function buildIndex(root) {
 
   (function collect(node) {
     if (!node) return;
-    if (node.type === 'file') { paths.push(node.path); return; }
+    if (node.type === 'file') {
+      const rel = prel(root, node.path);
+      if (scopeExcludes(rel, excludes, includes)) return;
+      paths.push(node.path);
+      return;
+    }
     for (const c of node.children) collect(c);
   })(tree);
 
@@ -1682,6 +1739,8 @@ function indexState() {
        a cached load left this at zero, which the UI would have shown as "0 MB"
        for a one-gigabyte index. */
     binaryBytes: (idx && idx.binaryBytes) || (db ? db.bytes : 0),
+    /* 索引二进制文件位置（向导底部展示「索引文件位置」用）。 */
+    indexPath: projectRoot ? binaryFileFor(projectRoot) : '',
     layers: { l1: !!db, l2: !!l2, l3: !!l3 },
     /* True when the tree was cut off by MAX_FILES. Reported rather than left to
        be inferred from a suspiciously round file count. */
@@ -1701,16 +1760,59 @@ function indexState() {
 }
 
 /**
+ * 当前文件是否建立了索引（主代码窗面包屑旁的状态标记）。
+ * 返回 { indexed, reason }，reason ∈ indexed | no-index | building | excluded | not-code | missing。
+ */
+async function indexFileStatus(root, pathOrRel) {
+  let rel = String(pathOrRel || '').replace(/\\/g, '/').trim();
+  if (!rel) return { indexed: false, reason: 'missing' };
+  const rootNorm = String(root || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (rootNorm && rel.startsWith(rootNorm + '/')) rel = rel.slice(rootNorm.length + 1);
+  rel = rel.replace(/^\/+/, '');
+  if (!rel) return { indexed: false, reason: 'missing' };
+
+  const idx = currentIndex();
+  const d = db && typeof db.fileIdOf === 'function' ? db : null;
+  if (idx && d) {
+    const id = d.fileIdOf(rel);
+    if (id !== null && id !== undefined && id >= 0) return { indexed: true, reason: 'indexed' };
+  }
+  if (!idx) return { indexed: false, reason: indexBuilding ? 'building' : 'no-index' };
+
+  /* 不在索引里：先归类“本来就不会进索引”的情况。 */
+  const segs = rel.split('/');
+  const name = segs[segs.length - 1] || '';
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    if (segs[i].startsWith('.') || SKIP_DIRS.has(segs[i])) return { indexed: false, reason: 'excluded' };
+  }
+  if (!isCodeFile(name)) return { indexed: false, reason: 'not-code' };
+  try {
+    const opts = await loadScope(root);
+    const excludes = scopeList(opts && opts.excludes);
+    const includes = Array.from(new Set([
+      ...scopeList(opts && opts.includes),
+      ...scopeList(opts && opts.temp),
+      ...scopeList(opts && opts.silent),
+    ]));
+    if (scopeExcludes(rel, excludes, includes)) return { indexed: false, reason: 'excluded' };
+  } catch { /* 读取范围配置失败时按缺省判断 */ }
+  if (indexBuilding) return { indexed: false, reason: 'building' };
+  return { indexed: false, reason: 'missing' };
+}
+
+/**
  * Explicit build / rebuild - triggered by the toolbar button.
  *
  * 这是**全量重建**：每个文件都会重新读盘 + 解析（没有"未改动文件复用符号"的捷径，
  * 之前那句注释是假的，形参 prevByRel 也从没被用过）。全量是刻意的 —— 解析器版本一变
  * （PARSER_REV），只有重新提取才能把新字段补进索引。
  */
-async function buildIndexNow(sink) {
+async function buildIndexNow(sink, options) {
   if (!projectRoot) throw new Error('no project opened');
   if (indexBuilding) return indexBuilding;
 
+  /* 范围/树可能刚变过，统计缓存作废。 */
+  scopeStatsCache = null;
   const root = projectRoot;
   buildSink = typeof sink === 'function' ? sink : null;
   buildCancel = false;
@@ -1721,7 +1823,7 @@ async function buildIndexNow(sink) {
     try {
       /* 全量重新提取：本项目**没有**"未改动文件复用符号"的捷径
          （旧参数 prevByRel 从没被 buildIndex 用过，已删，免得注释继续骗人）。 */
-      const idx = await buildIndex(root);
+      const idx = await buildIndex(root, options);
       /* 项目已切换:不要把上一个项目的索引写进新项目的缓存目录。 */
       if (root !== projectRoot || buildCancel) throw abortError();
       reportWriting();
@@ -1758,21 +1860,9 @@ async function buildIndexNow(sink) {
 
   indexBuilding = job;
   try {
-    const idx = await job;
-    /* 这次建索引里自动推导出了规则（已写进包）→ 立刻再建一次让它们生效。
-       只重入一轮（`autoRebuildGuard`），避免"规则永远在变"时无限重来。 */
-    if (idx && idx.autoDerived && !autoRebuildGuard) {
-      autoRebuildGuard = true;
-      try {
-        indexBuilding = null;
-        buildSink = null;
-        buildCancel = false;
-        return await buildIndexNow(sink);
-      } finally {
-        autoRebuildGuard = false;
-      }
-    }
-    return idx;
+    /* 用户要求：SourceLook 不做任何自动重建。自动推导出的新规则只写进增强包，
+       交给用户下一次手动重建时生效（这里不再自动重入第二次构建）。 */
+    return await job;
   } finally {
     /* 重入期间不要清（外层那个 return 还要用 indexBuilding 之外的状态）；
        已被后一任构建/换项目接管时也不要清（否则会把新 job 的 building 状态抹掉，
@@ -1791,6 +1881,126 @@ function cancelBuild() {
   if (buildState && buildState.phase === 'write') return { canceled: false, reason: 'writing' };
   buildCancel = true;
   return { canceled: true };
+}
+
+/* ---- 索引范围：项目内持久化 + 预览统计 --------------------------------- */
+
+/* 只存项目相对路径；本地项目落在 <root>/.sourcelook/config/scope.json。 */
+function scopeConfigFile(root) {
+  if (isRemoteRoot(root)) {
+    return path.join(os.tmpdir(), 'kernelsight-scope-' + rootHash(root) + '.json');
+  }
+  return path.join(root, LOCAL_INDEX_DIR, 'config', 'scope.json');
+}
+
+async function loadScope(root) {
+  try {
+    const raw = await fsp.readFile(scopeConfigFile(root), 'utf8');
+    const data = JSON.parse(raw);
+    return {
+      excludes: scopeList(data && data.excludes),
+      includes: scopeList(data && data.includes),
+      /* 临时保留（勾回自动产生，取消勾选即删；只属于当前项目）。 */
+      temp: scopeList(data && data.temp),
+      /* 已删除按钮、但当前仍要保留的路径（不显示为按钮）。 */
+      silent: scopeList(data && data.silent),
+      updatedAt: Number(data && data.updatedAt) || 0
+    };
+  } catch {
+    return { excludes: [], includes: [], temp: [], silent: [], updatedAt: 0 };
+  }
+}
+
+async function saveScope(root, scope) {
+  const payload = {
+    version: 1,
+    excludes: scopeList(scope && scope.excludes),
+    includes: scopeList(scope && scope.includes),
+    temp: scopeList(scope && scope.temp),
+    silent: scopeList(scope && scope.silent),
+    updatedAt: Date.now()
+  };
+  const file = scopeConfigFile(root);
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  await fsp.writeFile(file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  return payload;
+}
+
+/* 向导里「将索引 N 个文件」的统计：只用代码文件（与正式索引口径一致）。
+   树扫描结果缓存 10 秒，避免用户每勾一次就全树重扫。 */
+let scopeStatsCache = null;
+async function scopeTreeFor(root) {
+  if (scopeStatsCache && scopeStatsCache.root === root
+      && Date.now() - scopeStatsCache.at < 10000) {
+    return scopeStatsCache;
+  }
+  const { tree, count, truncated } = await buildTree(root, () => {}, () => false);
+  scopeStatsCache = { root, at: Date.now(), tree, count, truncated: !!truncated };
+  return scopeStatsCache;
+}
+
+async function scopeStats(root, options) {
+  const excludes = scopeList(options && options.excludes);
+  const includes = scopeList(options && options.includes);
+  const { tree, count, truncated } = await scopeTreeFor(root);
+  let excluded = 0;
+  const top = new Map();
+  (function walk(node) {
+    if (!node) return;
+    if (node.type === 'file') {
+      const rel = prel(root, node.path);
+      const out = scopeExcludes(rel, excludes, includes);
+      if (out) excluded += 1;
+      const slash = rel.indexOf('/');
+      const head = slash >= 0 ? rel.slice(0, slash) : rel;
+      let t = top.get(head);
+      if (!t) { t = { rel: head, total: 0, excluded: 0 }; top.set(head, t); }
+      t.total += 1;
+      if (out) t.excluded += 1;
+      return;
+    }
+    for (const c of node.children) walk(c);
+  })(tree);
+  return {
+    total: count,
+    excluded,
+    included: Math.max(0, count - excluded),
+    truncated,
+    top: Array.from(top.values()).sort((a, b) => a.rel.localeCompare(b.rel))
+  };
+}
+
+/* 向导里的目录搜索：只遍历目录（不读文件），深度/访问量/结果都有上限。 */
+async function scopeFindDirs(root, query) {
+  /* 空格分隔多关键字：路径必须同时包含全部关键字。 */
+  const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || isRemoteRoot(root)) return [];
+  const out = [];
+  const MAX_RESULTS = 200;
+  const MAX_VISIT = 6000;
+  const MAX_DEPTH = 8;
+  let visited = 0;
+  async function walk(dir, rel, depth) {
+    if (out.length >= MAX_RESULTS || visited >= MAX_VISIT || depth > MAX_DEPTH) return;
+    visited += 1;
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+    const dirs = entries
+      .filter((e) => e.isDirectory() && !SKIP_DIRS.has(e.name) && !e.name.startsWith('.'))
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b));
+    for (const name of dirs) {
+      const childRel = rel === '' ? name : rel + '/' + name;
+      const hay = childRel.toLowerCase();
+      if (tokens.every((t) => hay.includes(t))) {
+        out.push({ path: childRel, name });
+        if (out.length >= MAX_RESULTS) return;
+      }
+      await walk(path.join(dir, name), childRel, depth + 1);
+    }
+  }
+  await walk(root, '', 0);
+  return out;
 }
 
 /** The index, if one exists and belongs to the current project. */
@@ -4968,5 +5178,12 @@ module.exports = {
   enhanceDerive,
   enhancePreview,
   enhanceSave,
-  isCodeFile
+  isCodeFile,
+  /* 索引范围（仅索引） */
+  indexFileStatus,
+  loadScope,
+  saveScope,
+  scopeStats,
+  scopeFindDirs,
+  scopeList
 };

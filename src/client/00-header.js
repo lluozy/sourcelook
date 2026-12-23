@@ -16,9 +16,9 @@ window.__ModuleLoader__.load({
 
     const NS = 'sourcelook';
     const API = '/api/sourcelook';
-    const BUILD_TAG = '2026-12-08-b6';
+    const BUILD_TAG = '2026-12-23-a1';
     /* SourceLook 插件自身的版本号（与 DSH 无关）；关于对话框显示它。 */
-    const PLUGIN_VERSION = '1.5.189';
+    const PLUGIN_VERSION = '1.5.190';
     const HEADER = 'x-sourcelook';
 
     const MODE_KEY = 'sourcelook.mode';
