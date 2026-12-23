@@ -21,6 +21,8 @@
         let alive = true;
         setLoading(true);
         setError(null);
+        /* 切目录时先清掉上一个目录的条目：加载中按回车不会打开旧目录里的文件。 */
+        setEntries([]);
         api(`/tree?path=${encodeURIComponent(path)}`, undefined, sessionId)
           .then((data) => {
             if (!alive) return;
@@ -104,6 +106,7 @@
             onChange: (event) => setFilter(event.target.value),
             onKeyDown: (event) => {
               if (event.key !== 'Enter') return;
+              if (loading) return;
               const firstFile = visible.find((entry) => entry.type === 'file');
               if (firstFile) void onOpen(firstFile.path);
             },

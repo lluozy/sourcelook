@@ -916,6 +916,30 @@
 
       const previewLine = Number(preview?.line) || 1;
 
+      /* 结果列表键盘可用：上下移动选中、Enter 打开当前项（与 F4 同一套选中态）。 */
+      const onListKeyDown = (event) => {
+        if (hits.length === 0) return;
+        const current = typeof win.selected === 'number' ? win.selected : -1;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const delta = event.key === 'ArrowDown' ? 1 : -1;
+          let next;
+          if (current < 0) next = delta > 0 ? 0 : hits.length - 1;
+          else next = Math.max(0, Math.min(hits.length - 1, current + delta));
+          onSelect(next, hits[next]);
+          const listEl = event.currentTarget;
+          window.requestAnimationFrame(() => {
+            const row = listEl?.querySelector?.(`.sl-rw-row[data-i="${next}"]`);
+            if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' });
+          });
+          return;
+        }
+        if (event.key === 'Enter' && current >= 0 && hits[current]) {
+          event.preventDefault();
+          onOpen(hits[current]);
+        }
+      };
+
       /* 一条结果行：分组与平铺共用；index 保持 hits 里的原始下标，
          F4 逐条与选中高亮都不受分组影响。 */
       const resultRow = (hit, index) => {
@@ -1009,7 +1033,7 @@
           onClick: onClose,
         }, '×'),
       ),
-      h('div', { className: 'sl-rw-list', role: 'listbox' },
+      h('div', { className: 'sl-rw-list', role: 'listbox', tabIndex: 0, onKeyDown: onListKeyDown },
         loading
           ? h('div', { className: 'sl-rw-loading' },
             h('span', { className: 'sl-rw-spin', 'aria-hidden': true }),

@@ -18,6 +18,24 @@
          * raw keydown: Desktop intercepts accepted combinations before local
          * handlers, and Ctrl+P is already DSH's Files command. Ctrl+Alt+P (and
          * its Cmd+Option+P form) is free and appears in Settings → Shortcuts. */
+        /* 只有 SourceLook 可见且焦点在它自己的 layer 内时才消费快捷键。
+           D 模式隐藏、或 C 模式焦点在右侧 DSH 子窗（#root）里时返回 pass，
+           避免抢 DSH 输入框的 Ctrl+Alt+R / Ctrl+Alt+P。 */
+        const sourceLookFocused = () => {
+          try {
+            const active = document.activeElement;
+            if (!active || active === document.body || active === document.documentElement) return false;
+            if (typeof active.closest === 'function' && active.closest('#root')) return false;
+            const layers = document.querySelectorAll('.sl-layer');
+            for (const layer of layers) {
+              if (layer.classList.contains('mode-D')) continue;
+              if (layer.style.display === 'none') continue;
+              if (typeof layer.getClientRects === 'function' && layer.getClientRects().length === 0) continue;
+              if (layer.contains(active)) return true;
+            }
+          } catch { /* ignore */ }
+          return false;
+        };
         const shortcuts = ctx.get('shortcuts');
         if (shortcuts && typeof shortcuts.register === 'function') {
           ctx.effect(() => {
@@ -37,10 +55,12 @@
                   'web:windows': { code: 'KeyP', modifiers: ['primary', 'alt', 'shift'] },
                   'web:macos': { code: 'KeyP', modifiers: ['primary', 'alt', 'shift'] },
                 },
-                resolve: () => ({
-                  status: 'handled',
-                  run: () => window.dispatchEvent(new CustomEvent('sourcelook:open-symbol-search')),
-                }),
+                resolve: () => (sourceLookFocused()
+                  ? {
+                    status: 'handled',
+                    run: () => window.dispatchEvent(new CustomEvent('sourcelook:open-symbol-search')),
+                  }
+                  : { status: 'pass' }),
               });
             } catch (error) {
               console.error('[sourcelook] shortcut registration failed:', error);
@@ -63,10 +83,12 @@
                   'web:windows': { code: 'KeyR', modifiers: ['primary', 'alt', 'shift'] },
                   'web:macos': { code: 'KeyR', modifiers: ['primary', 'alt', 'shift'] },
                 },
-                resolve: () => ({
-                  status: 'handled',
-                  run: () => window.location.reload(),
-                }),
+                resolve: () => (sourceLookFocused()
+                  ? {
+                    status: 'handled',
+                    run: () => window.location.reload(),
+                  }
+                  : { status: 'pass' }),
               });
             } catch (error) {
               console.error('[sourcelook] reload shortcut registration failed:', error);

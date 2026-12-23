@@ -1,6 +1,6 @@
 'use strict';
 /*
- * KernelSight - local filesystem & index service (main process side).
+ * SourceLook - local filesystem & index service (main process side).
  *
  * Deliberately free of Electron imports so it can be unit-tested with plain node.
  *
@@ -111,6 +111,8 @@ const MAX_OPEN_SIZE = 2 * 1024 * 1024;   // refuse to open anything larger
 let projectRoot = null;
 let indexCache = null;
 let indexBuilding = null;
+/* 删除索引进行中：期间禁止加载/启动构建，避免旧加载或新构建把索引写回。 */
+let indexDeleting = false;
 /* 每次开始构建 / 换项目都 +1。旧构建的 finally 只有在**自己仍是最新一任**时才允许
    清空全局状态 —— 否则切项目后旧 job 会把新 job 的 indexBuilding/buildCancel 一起清掉，
    导致"building:false + 取消失效 + 两个 builder 同时写同一份 .tmp"。 */
@@ -216,7 +218,7 @@ function projectName(root) {
 /** 本地临时缓存：远程索引下载到这里再打开（userData 里不放远程索引）。 */
 function remoteIndexCache(root) {
   const h = crypto.createHash('sha1').update(String(root)).digest('hex').slice(0, 16);
-  const base = path.join(os.tmpdir(), 'kernelsight-remote-' + h);
+  const base = path.join(os.tmpdir(), 'sourcelook-remote-' + h);
   return { db: base + '.crdb', meta: base + '.json' };
 }
 
@@ -1078,17 +1080,19 @@ async function changedSince(idx) {
  */
 async function loadIndexFromDisk() {
   if (!projectRoot) throw new Error('no project opened');
+  if (indexDeleting) return indexState();
   if (currentIndex()) return { ...indexState(), symbols: indexCache.symbols };
 
   const t0 = Date.now();
   const idx = await readDiskIndex(projectRoot);
-  if (!idx) return indexState();
+  if (!idx || indexDeleting) return indexState();
 
   /* 二进制索引是这份缓存的另一半：文件在、但版本号与当前代码不符（或已
      损坏）时，整份索引都不可用。按「没有索引」处理，界面回到「建立索引」，
      而不是一个看着建好了、点「谁调用我」却查不到东西的半成品。旧文件不删，
      下一次构建会把两份一起重写。 */
   const aux = await openAuxiliary(projectRoot);
+  if (indexDeleting) { closeAuxiliary(); return indexState(); }
   if (aux === AUX_INVALID) {
     console.error('[fs-service] index is outdated or damaged — treated as "not indexed"');
     return indexState();
@@ -1096,6 +1100,7 @@ async function loadIndexFromDisk() {
 
   indexCache = idx;
   const changed = await changedSince(idx);
+  if (indexDeleting) return indexState();
   idx.changedFiles = changed;
   /* 解析器升级后旧索引缺新提取的字段（位域、多声明符…）：标记过期并让界面看得见，
      仍然允许查询（成员兜底会补），但不再"静默按旧索引回答"。 */
@@ -1723,6 +1728,7 @@ function indexState() {
     built: !!idx,
     root: projectRoot,
     building: !!indexBuilding,
+    deleting: indexDeleting,
     /* Counts come from the BINARY index. The in-memory symbol array is gone -
        twelve million objects was the single largest allocation in the process
        and every question it answered can be answered from the file
@@ -1809,6 +1815,7 @@ async function indexFileStatus(root, pathOrRel) {
  */
 async function buildIndexNow(sink, options) {
   if (!projectRoot) throw new Error('no project opened');
+  if (indexDeleting) throw new Error('索引正在删除中，请稍后再试');
   if (indexBuilding) return indexBuilding;
 
   /* 范围/树可能刚变过，统计缓存作废。 */
@@ -1883,12 +1890,82 @@ function cancelBuild() {
   return { canceled: true };
 }
 
+/**
+ * 删除当前项目已保存的索引（index.json + index.crdb）。
+ * 范围配置（scope.json）不动：重建时沿用原来的排除/保留设置。
+ * 构建中不允许删除，避免旧构建随后又把索引写回来。
+ */
+async function deleteIndex() {
+  if (!projectRoot) return { ok: false, reason: 'noProject', error: '还没有打开项目' };
+  if (indexBuilding) return { ok: false, reason: 'building', error: '索引正在构建中，请先取消索引再删除。' };
+  const root = projectRoot;
+  const dir = localIndexDir(root);
+  /* 项目内的索引目录不允许是符号链接：否则删除会跟随链接删到项目外。 */
+  if (dir !== cacheDir) {
+    try {
+      const st = await fsp.lstat(dir);
+      if (st.isSymbolicLink()) {
+        return { ok: false, reason: 'unsafePath', error: '索引目录是符号链接，已拒绝删除。' };
+      }
+      const realRoot = await fsp.realpath(root);
+      const realDir = await fsp.realpath(dir);
+      const expect = path.join(realRoot, LOCAL_INDEX_DIR);
+      const same = process.platform === 'win32'
+        ? realDir.toLowerCase() === expect.toLowerCase()
+        : realDir === expect;
+      if (!same) return { ok: false, reason: 'unsafePath', error: '索引目录不在项目目录内，已拒绝删除。' };
+    } catch (error) {
+      return { ok: false, reason: 'unsafePath', error: String((error && error.message) || error) };
+    }
+  }
+  indexDeleting = true;
+  try {
+    const stamp = process.pid + '-' + Date.now();
+    const staged = [];
+    try {
+      for (const file of [indexFileFor(root), binaryFileFor(root)]) {
+        try {
+          await fsp.lstat(file);
+        } catch (error) {
+          if (error && error.code === 'ENOENT') continue;
+          throw error;
+        }
+        const tmp = file + '.deleting-' + stamp;
+        await fsp.rename(file, tmp);
+        staged.push({ file, tmp });
+      }
+    } catch (error) {
+      /* 第二份挪不动时把第一份放回原位，避免半删除；回滚也失败则清内存状态。 */
+      let rolledBack = true;
+      for (const item of staged.reverse()) {
+        try { await fsp.rename(item.tmp, item.file); } catch { rolledBack = false; }
+      }
+      if (!rolledBack && root === projectRoot) {
+        indexCache = null;
+        closeAuxiliary();
+      }
+      return { ok: false, reason: 'deleteFailed', error: String((error && error.message) || error) };
+    }
+    for (const item of staged) {
+      try { await fsp.unlink(item.tmp); } catch { /* 已从活动索引位置移走，残留临时文件不影响 */ }
+    }
+    if (root === projectRoot) {
+      indexCache = null;
+      closeAuxiliary();
+    }
+    indexDeleting = false;
+    return { ok: true, removed: staged.map((item) => item.file), state: indexState() };
+  } finally {
+    indexDeleting = false;
+  }
+}
+
 /* ---- 索引范围：项目内持久化 + 预览统计 --------------------------------- */
 
 /* 只存项目相对路径；本地项目落在 <root>/.sourcelook/config/scope.json。 */
 function scopeConfigFile(root) {
   if (isRemoteRoot(root)) {
-    return path.join(os.tmpdir(), 'kernelsight-scope-' + rootHash(root) + '.json');
+    return path.join(os.tmpdir(), 'sourcelook-scope-' + rootHash(root) + '.json');
   }
   return path.join(root, LOCAL_INDEX_DIR, 'config', 'scope.json');
 }
@@ -2034,20 +2111,6 @@ async function listFiles() {
 
 /* ----------------------------------------------------------------- files */
 
-function safeResolve(root, rel) {
-  if (!root) return null;
-  if (isRemoteRoot(root)) {
-    const abs = remoteFs.resolve(root, rel);
-    const norm = remoteFs.rel(root, abs);
-    if (norm === null || norm.split('/').indexOf('..') >= 0) return null;
-    return abs;
-  }
-  const abs = path.resolve(root, rel);
-  const norm = path.relative(root, abs);
-  if (norm.startsWith('..') || path.isAbsolute(norm)) return null;
-  return abs;
-}
-
 /** 渲染进程传来的绝对路径必须落在项目内（本地/远程同一套判断）。 */
 function resolveInside(absPath) {
   if (!projectRoot) throw new Error('no project opened');
@@ -2068,42 +2131,6 @@ function resolveInside(absPath) {
     throw err;
   }
   return abs;
-}
-
-async function readFile(absPath) {
-  const io = ioFor(projectRoot);
-  const stat = await io.stat(absPath);
-  if (stat.size > MAX_OPEN_SIZE) {
-    const err = new Error('文件过大,暂不支持打开(> 2MB)');
-    err.code = 'TOO_LARGE';
-    throw err;
-  }
-  const content = await io.readText(absPath);
-  const rel = projectRoot ? prel(projectRoot, absPath) : pbase(absPath);
-  return { path: absPath, rel, content, size: stat.size };
-}
-
-async function writeFile(absPath, content) {
-  if (!projectRoot) throw new Error('no project opened');
-  const abs = resolveInside(absPath);
-  await ioFor(projectRoot).writeFile(abs, content);
-
-  /* 保存后旧的 AST 作用域就过期了（版本号对不上也会自愈，这里直接扔掉更快）。 */
-  const savedRel = prel(projectRoot, abs);
-  if (savedRel !== '') localScope.invalidate(savedRel);
-
-  /* Keep the index but mark it stale: the user decides when to refresh it
-   * (F1.11 - never rebuild behind their back). */
-  const idx = currentIndex();
-  if (idx) {
-    const rel = savedRel;
-    const changed = idx.changedFiles || [];
-    if (!changed.includes(rel)) changed.push(rel);
-    idx.changedFiles = changed;
-    idx.stale = true;
-  }
-
-  return { ok: true, path: abs, bytes: Buffer.byteLength(content, 'utf8') };
 }
 
 /**
@@ -3744,13 +3771,16 @@ function macroDefineBlockAt(lines, line) {
     if (++guard > 400) return null;
   }
   if (i < 0) return null;
-  const m = /^\s*#\s*define\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?/.exec(String(lines[i] || ''));
+  /* 函数宏的 `(` 必须紧跟宏名：`#define OBJ (x)` 是对象宏。 */
+  const m = /^\s*#\s*define\s+([A-Za-z_]\w*)(?:\(([^)]*)\))?/.exec(String(lines[i] || ''));
   if (!m) return null;
   /* 块尾 = 连续续行的最后一行。 */
   let end = i;
   while (end < lines.length - 1 && /\\\s*$/.test(String(lines[end] || ''))) end += 1;
   if (at > end) return null;
-  const params = m[2] === undefined ? [] : m[2].split(',').map((s) => s.trim()).filter(Boolean);
+  const params = m[2] === undefined || String(m[2]).trim() === ''
+    ? []
+    : String(m[2]).split(',').map((s) => s.trim());
   return { name: m[1], params, start: i, end };
 }
 
@@ -4562,7 +4592,7 @@ async function reportDefines(idx, root) {
         fileLines.set(hit.file, lines);
       }
       const raw = lines[hit.line - 1] || '';
-      const m = /^\s*#\s*define\s+[A-Za-z_]\w*\s*(\([^)]*\))?/.exec(raw);
+      const m = /^\s*#\s*define\s+[A-Za-z_]\w*(\([^)]*\))?/.exec(raw);
       const params = (m && m[1]) ? m[1] : '';
       defines[n] = ('#define ' + n + params + ' ' + String(hit.value || ''))
         .replace(/\\\s*$/, '').replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -4681,9 +4711,10 @@ async function macroDefsFor(names, preferRel) {
       cache.set(hit.file, lines);
     }
     const raw = lines[hit.line - 1] || '';
-    const m = /^\s*#\s*define\s+[A-Za-z_]\w*\s*(\([^)]*\))?/.exec(raw);
+    /* 函数宏的 `(` 必须紧跟宏名：`#define OBJ (x)` 是对象宏。 */
+    const m = /^\s*#\s*define\s+[A-Za-z_]\w*(\([^)]*\))?/.exec(raw);
     const params = (m && m[1])
-      ? m[1].slice(1, -1).split(',').map((s) => s.trim()).filter(Boolean) : [];
+      ? (m[1].slice(1, -1).trim() === '' ? [] : m[1].slice(1, -1).split(',').map((s) => s.trim())) : [];
     out.set(n, { params, body: String(hit.value || ''), file: hit.file, line: hit.line });
   }
   return out;
@@ -4702,14 +4733,32 @@ function splitTopArgs(text) {
   const out = [];
   let depth = 0;
   let start = 0;
+  let quote = '';
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i];
+    if (quote !== '') {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
+    }
     if (ch === '(' || ch === '[' || ch === '{') depth += 1;
     else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
     else if (ch === ',' && depth === 0) { out.push(s.slice(start, i)); start = i + 1; }
   }
   out.push(s.slice(start));
-  return out.map((t) => t.trim()).filter((t) => t.length > 0);
+  if (out.length === 1 && out[0].trim() === '') return [];
+  return out.map((t) => t.trim());
 }
 
 /** 宏体 + 形参 + 实参 → 展开文本（单层）。 */
@@ -4754,8 +4803,25 @@ async function expandMacro(want, rel, opts) {
       const joined = [from.slice(open + 1)].concat(lines.slice(line, line + 20)).join('\n');
       let depth = 1;
       let end = -1;
+      let quote = '';
       for (let i = 0; i < joined.length; i += 1) {
         const ch = joined[i];
+        if (quote !== '') {
+          if (ch === '\\') { i += 1; continue; }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === '/' && joined[i + 1] === '/') {
+          while (i < joined.length && joined[i] !== '\n') i += 1;
+          continue;
+        }
+        if (ch === '/' && joined[i + 1] === '*') {
+          i += 2;
+          while (i < joined.length && !(joined[i] === '*' && joined[i + 1] === '/')) i += 1;
+          i += 1;
+          continue;
+        }
         if (ch === '(') depth += 1;
         else if (ch === ')') { depth -= 1; if (depth === 0) { end = i; break; } }
       }
@@ -5145,16 +5211,14 @@ module.exports = {
   buildIndex,
   buildIndexNow,
   cancelBuild,
+  deleteIndex,
   indexState,
   loadIndexFromDisk,
   indexFileFor,
   binaryFileFor,
   setCacheDir,
   listFiles,
-  safeResolve,
   resolveInside,
-  readFile,
-  writeFile,
   grep,
   searchSymbols,
   symbolsPage,

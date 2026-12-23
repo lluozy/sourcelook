@@ -520,6 +520,43 @@ function pendingPathOf(root) {
 }
 
 /**
+ * 宏体里所有「`##` 拼名」的位置（支持 `pre_##mid##_post` 这种多段链）。
+ * 返回 pattern / 起止位置 / 之后紧邻文本：规则推导器（macro-derive）需要位置
+ * 判断“前面是不是类型”，体检/台账只需要 pattern，共用这一份实现。
+ *
+ * @returns {Array<{pattern:string,start:number,end:number,after:string}>}
+ */
+function gluedGroups(body, params) {
+  const out = [];
+  const src = String(body || '');
+  const list = Array.isArray(params) ? params : [];
+  const tokenRe = /[A-Za-z0-9_]+/g;
+  let m;
+  while ((m = tokenRe.exec(src)) !== null) {
+    const pieces = [m[0]];
+    let cursor = m.index + m[0].length;
+    for (;;) {
+      const glue = /^\s*##\s*([A-Za-z0-9_]+)/.exec(src.slice(cursor));
+      if (!glue) break;
+      pieces.push(glue[1]);
+      cursor += glue[0].length;
+    }
+    if (pieces.length < 2) continue;
+    tokenRe.lastIndex = cursor;
+    const paramCount = pieces.filter((p) => list.indexOf(p) >= 0).length;
+    /* 至少有一个形参、也至少有一个字面量（纯形参拼接先不推）。 */
+    if (paramCount === 0 || paramCount === pieces.length) continue;
+    let pattern = '';
+    for (const p of pieces) {
+      const idx = list.indexOf(p);
+      pattern += idx >= 0 ? '$' + idx : p;
+    }
+    out.push({ pattern, start: m.index, end: cursor, after: src.slice(cursor).trimStart() });
+  }
+  return out;
+}
+
+/**
  * 从宏体推导「名字模板」，例如
  *
  *     struct device_attribute dev_attr_##_name = __ATTR_RO(_name)
@@ -532,19 +569,7 @@ function pendingPathOf(root) {
  * 由调用方判定"说不清"。体检（auditPack）与台账（classifyMacro）共用这一份。
  */
 function derivePatterns(body, params) {
-  const out = new Set();
-  const at = new Map((params || []).map((p, i) => [p, i]));
-  const re = /([A-Za-z0-9_]+)\s*##\s*([A-Za-z0-9_]+)/g;
-  let m;
-  while ((m = re.exec(String(body || ''))) !== null) {
-    const L = m[1];
-    const R = m[2];
-    const li = at.has(L) ? at.get(L) : -1;
-    const ri = at.has(R) ? at.get(R) : -1;
-    if (li >= 0 && ri < 0) out.add('$' + li + R);
-    else if (li < 0 && ri >= 0) out.add(L + '$' + ri);
-  }
-  return Array.from(out);
+  return Array.from(new Set(gluedGroups(body, params).map((g) => g.pattern)));
 }
 
 /**
@@ -751,5 +776,5 @@ function pendingText(meta, opts) {
 module.exports = {
   SCHEMA, PACK_REL, PENDING_REL, packPathOf, reportPathOf, pendingPathOf,
   normalize, parseText, statusOf, reportText, pendingText,
-  derivePatterns, classifyMacro, KIND_TITLE
+  derivePatterns, gluedGroups, classifyMacro, KIND_TITLE
 };

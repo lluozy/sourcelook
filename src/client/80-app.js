@@ -32,12 +32,6 @@
     }
 
     /* 保留给别的调用点：只压前面，留最后 max 个字符。 */
-    function tailChars(value, max = 20) {
-      const text = String(value || '');
-      if (text.length <= max) return text;
-      return `…${text.slice(text.length - max)}`;
-    }
-
     function formatEta(ms) {
       const seconds = Math.max(0, Math.round(Number(ms) / 1000));
       if (seconds <= 4) return '即将完成';
@@ -169,8 +163,7 @@
       goto: '流程控制关键字，不是符号。',
     };
 
-    /* 文本偏移处的词法区域：0=代码 1=注释 2=字符串。逐字符扫描，C 规则。 */
-    const LANG_BY_EXT = { py: 'python', pyw: 'python', pyi: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', ts: 'typescript', mts: 'typescript', cts: 'typescript', tsx: 'typescript', java: 'java', go: 'go', rs: 'rust', c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp', cc: 'cpp', hh: 'cpp', cxx: 'cpp' };
+    /* 文本偏移处的词法区域：返回 'code' | 'comment' | 'string'。逐字符扫描，C 规则。 */
     const LANG_KEYWORDS = {
       python: new Set(['def', 'class', 'return', 'if', 'elif', 'else', 'for', 'while', 'in', 'is', 'not', 'and', 'or', 'import', 'from', 'as', 'try', 'except', 'finally', 'with', 'lambda', 'yield', 'async', 'await', 'pass', 'break', 'continue', 'raise', 'global', 'nonlocal', 'del']),
       javascript: new Set(['function', 'class', 'const', 'let', 'var', 'return', 'if', 'else', 'for', 'while', 'switch', 'case', 'break', 'continue', 'new', 'this', 'import', 'export', 'from', 'async', 'await', 'try', 'catch', 'finally', 'throw', 'typeof', 'instanceof', 'in', 'of']),
@@ -179,9 +172,10 @@
     };
     const LANG_LABEL = { python: 'Python', javascript: 'JavaScript', typescript: 'TypeScript', java: 'Java', go: 'Go', rust: 'Rust' };
     function languageOfPath(rel) {
-      const base = String(rel || '').split('/').pop() || '';
-      const ext = (/\\.([A-Za-z0-9]+)$/.exec(base) || [])[1];
-      return LANG_BY_EXT[String(ext || '').toLowerCase()] || 'c';
+      /* 复用 30-api.js 的语言表，别再维护第二份扩展名名单。 */
+      const lang = languageOf(rel);
+      if (lang === 'c' || lang === 'cpp' || LANG_LABEL[lang] !== undefined) return lang;
+      return 'c';
     }
     function lexicalStateAtOffset(text, offset, lang = 'c') {
       let mode = 0;
@@ -350,17 +344,11 @@
       const [enhanceConfig, setEnhanceConfig] = useState('');
       const [enhancePreview, setEnhancePreview] = useState(null);
       const [enhanceBusy, setEnhanceBusy] = useState(false);
-      const [aiOpen, setAiOpen] = useState(false);
-      const [aiWord, setAiWord] = useState('');
-      const [aiText, setAiText] = useState('');
       const [aiConfig, setAiConfig] = useState(readAiConfig);
-      const [aiShowConfig, setAiShowConfig] = useState(false);
-      const [aiModels, setAiModels] = useState([]);
-      const [aiLog, setAiLog] = useState(readAiLog);
-      const [aiBusy, setAiBusy] = useState(false);
       const [aiPromptChoice, setAiPromptChoice] = useState('');
-      const aiLogRef = useRef(null);
       const [pathOpen, setPathOpen] = useState(false);
+      const [deleteIndexOpen, setDeleteIndexOpen] = useState(false);
+      const [deleteIndexError, setDeleteIndexError] = useState('');
       /* 路径弹层的锚点：贴着"路径按钮"下方弹出（像菜单），不再居中飘在标题栏下。 */
       const [pathAnchor, setPathAnchor] = useState({ left: 240, top: 44 });
       const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
@@ -557,6 +545,7 @@
       const [symbolOpen, setSymbolOpen] = useState(false);
       const [symbolQuery, setSymbolQuery] = useState('');
       const [symbolResults, setSymbolResults] = useState([]);
+      const [symbolResultQuery, setSymbolResultQuery] = useState('');
       const [symbolLoading, setSymbolLoading] = useState(false);
       const [symbolError, setSymbolError] = useState(null);
       const [symbolNeedsIndex, setSymbolNeedsIndex] = useState(false);
@@ -687,6 +676,9 @@
          快速连点时只允许“最新一次请求”落地，否则旧应答会覆盖新选中行。 */
       const contextPreviewSeqRef = useRef(0);
       const contextSeqRef = useRef(0);
+      const reloadSeqRef = useRef(0);
+      const openFileSeqRef = useRef(0);
+      const resultReqRef = useRef(0);
       const historyRef = useRef([]);
       const historyIndexRef = useRef(-1);
       const autoContextRef = useRef('');
@@ -1511,7 +1503,6 @@
       }, [mode]);
       useEffect(() => { writeTheme(theme); }, [theme]);
       useEffect(() => { writeColors(colors); }, [colors]);      useEffect(() => { writeAiConfig(aiConfig); }, [aiConfig]);
-      useEffect(() => { writeAiLog(aiLog); }, [aiLog]);
       useEffect(() => {
         writePanes({
           symbolCollapsed: symbolPaneCollapsed,
@@ -1521,10 +1512,6 @@
           contextCollapsed,
         });
       }, [symbolPaneCollapsed, globalCollapsed, globalMode, contextOpen, contextCollapsed]);
-      useEffect(() => {
-        const node = aiLogRef.current;
-        if (node) node.scrollTop = node.scrollHeight;
-      }, [aiLog, aiBusy]);
 
       const shellToken = useRef(null);
       if (shellToken.current === null) shellToken.current = Symbol('sourcelook-shell');
@@ -1686,7 +1673,7 @@
 
       /* Declaration colouring. The index describes the file on disk, so a dirty
        * buffer must not be painted (its line numbers have moved). Papering over
-       * that would put colour on unrelated code, which KernelSight explicitly
+       * that would put colour on unrelated code, which the reader explicitly
        * avoids. */
       useEffect(() => {
         const adapter = adapterRef.current;
@@ -1712,7 +1699,7 @@
         try { adapter.applyCodeEmphasis({}); } catch { /* emphasis is optional */ }
         try {
           const symbols = outlineData.path === activePath ? outlineData.symbols : [];
-          const spans = semanticSpansFor(model, symbols || []);
+          const spans = semanticSpansFor(model, symbols || [], languageOfPath(outlineData.path || activePath));
           if (spans.length > 0) adapter.applySemanticSpans(spans);
           else adapter.clearSemanticSpans();
         } catch { /* semantic colour is optional */ }
@@ -1721,7 +1708,7 @@
             adapter.clearSemanticSpans();
             return;
           }
-          const spans = semanticSpansFor(model, outlineData.symbols);
+          const spans = semanticSpansFor(model, outlineData.symbols, languageOfPath(outlineData.path || activePath));
           if (spans.length === 0) adapter.clearSemanticSpans();
           else adapter.applySemanticSpans(spans);
         } catch {
@@ -1734,23 +1721,29 @@
         const query = symbolQuery.trim();
         if (query === '') {
           setSymbolResults([]);
+          setSymbolResultQuery('');
           setSymbolNeedsIndex(false);
           setSymbolError(null);
           setSymbolLoading(false);
           return undefined;
         }
         let alive = true;
+        /* 查询词一变立刻清掉旧结果并标记为加载中：回车不会把上一个词的结果打开。 */
+        setSymbolResults([]);
+        setSymbolResultQuery('');
         setSymbolLoading(true);
         const timer = window.setTimeout(async () => {
           try {
             const data = await api(`/symbols?q=${encodeURIComponent(query)}&limit=60`, undefined, sessionRef.current);
             if (!alive) return;
             setSymbolResults(Array.isArray(data.symbols) ? data.symbols : []);
+            setSymbolResultQuery(query);
             setSymbolNeedsIndex(data.needsIndex === true);
             setSymbolError(null);
           } catch (error) {
             if (!alive) return;
             setSymbolResults([]);
+            setSymbolResultQuery('');
             setSymbolError(errorText(error, tRef.current));
           } finally {
             if (alive) setSymbolLoading(false);
@@ -1788,6 +1781,8 @@
         setResultsPreview(null);
         previewCacheRef.current.clear();
         setSymbolOpen(false);
+        setPathOpen(false);
+        setDeleteIndexOpen(false);
         pendingRevealRef.current = null;
         pendingScrollRef.current = null;
 
@@ -2168,7 +2163,7 @@
         try { adapter.applyCodeEmphasis({}); } catch { /* emphasis is optional */ }
         try {
           const symbols = outlineData.path === activePath ? outlineData.symbols : [];
-          const spans = semanticSpansFor(model, symbols || []);
+          const spans = semanticSpansFor(model, symbols || [], languageOfPath(tab.path));
           if (spans.length > 0) adapter.applySemanticSpans(spans);
           else adapter.clearSemanticSpans();
         } catch { /* semantic colour is optional */ }
@@ -2292,22 +2287,28 @@
       }, []);
 
       const openFile = useCallback(async (rel) => {
-        if (!rootRef.current) return;
+        const seq = ++openFileSeqRef.current;
+        if (!rootRef.current) return false;
+        const rootAtStart = rootRef.current?.root || '';
         rememberCurrentHistory();
         const existing = tabsRef.current.find((tab) => tab.path === rel);
         if (existing) {
           setActivePath(rel);
           setPickerOpen(false);
-          return;
+          return true;
         }
         try {
           const data = await api(`/file?path=${encodeURIComponent(rel)}`, undefined, sessionRef.current);
+          /* 只让最后一次打开生效：快速点 A 再点 B 时，A 的晚到响应不能把 B 顶掉；
+             切项目后旧会话的响应也不能塞进新根。 */
+          if (seq !== openFileSeqRef.current) return false;
+          if ((rootRef.current?.root || '') !== rootAtStart) return false;
           /* 同一个文件被点两次（快速打开里双击）会并发两个请求：await 之后再
              复查一次，否则会开出两个同路径标签，二者共用草稿/dirty 键。 */
           if (tabsRef.current.some((tab) => tab.path === rel)) {
             setActivePath(rel);
             setPickerOpen(false);
-            return;
+            return true;
           }
           const tab = makeTab(data, data.content, false);
           setTabs((previous) => (previous.some((item) => item.path === rel) ? previous : [...previous, tab]));
@@ -2316,8 +2317,12 @@
           setConflict(null);
           addRecent(rel);
           if (data.readOnly) setNotice({ kind: 'warn', text: tRef.current('notUtf8') });
+          return true;
         } catch (error) {
-          setNotice({ kind: 'error', text: errorText(error, tRef.current) });
+          if (seq === openFileSeqRef.current && (rootRef.current?.root || '') === rootAtStart) {
+            setNotice({ kind: 'error', text: errorText(error, tRef.current) });
+          }
+          return false;
         }
       }, [addRecent]);
 
@@ -2381,6 +2386,9 @@
 
       const openFileAt = useCallback(async (rel, line, options) => {
         if (typeof rel !== 'string' || rel === '') return;
+        /* 任何导航入口都先发号：即使命中“当前活动文件”的快速路径，也要让
+           之前还没返回的打开请求作废，不能被旧响应反超。 */
+        openFileSeqRef.current += 1;
         const opts = options && typeof options === 'object' ? options : {};
         const column = Number(opts.column) > 0 ? Math.round(Number(opts.column)) : 0;
         const word = typeof opts.word === 'string' ? opts.word.trim() : '';
@@ -2396,7 +2404,8 @@
           [rel]: { line: targetLine, column: column > 0 ? column : 1 },
         };
         recordHistory(rel, targetLine);
-        pendingRevealRef.current = { path: rel, line: targetLine, column, word, flash };
+        const pendingReveal = { path: rel, line: targetLine, column, word, flash };
+        pendingRevealRef.current = pendingReveal;
         setSymbolOpen(false);
         if (activeRef.current === rel) {
           pendingRevealRef.current = null;
@@ -2407,7 +2416,11 @@
           } catch { /* decorative only */ }
           return;
         }
-        await openFile(rel);
+        const opened = await openFile(rel);
+        /* 被后一次打开顶掉/打开失败：别把旧目标的定位留着。 */
+        if (opened !== true && pendingRevealRef.current === pendingReveal) {
+          pendingRevealRef.current = null;
+        }
       }, [openFile, revealLine, recordHistory, rememberCurrentHistory, liveEditorLine]);
 
       openFileAtRef.current = openFileAt;
@@ -2436,6 +2449,9 @@
                 loading: false,
                 hunks: result && result.ok === true && Array.isArray(result.hunks) ? result.hunks : [],
                 raw: result && result.ok === true && typeof result.raw === 'string' ? result.raw : '',
+                truncated: result && result.ok === true && result.truncated === true,
+                hunksTruncated: result && result.ok === true && result.hunksTruncated === true,
+                rawTruncated: result && result.ok === true && result.rawTruncated === true,
                 error: result && result.ok === true ? null : (result?.reason || 'error'),
               },
             },
@@ -3195,6 +3211,29 @@
         }
       }, [refreshIndex, flashHint]);
 
+      const deleteIndexNow = useCallback(async () => {
+        if (indexBusy === true) return;
+        setIndexBusy(true);
+        setDeleteIndexError('');
+        try {
+          const data = await api('/index/delete', { method: 'POST' }, sessionRef.current);
+          if (data?.ok !== true) {
+            setDeleteIndexError(data?.error?.message || '删除索引失败。');
+            return;
+          }
+          if (data.state) setIndexInfo(data.state);
+          else await refreshIndex();
+          setDeleteIndexOpen(false);
+          flashHint('索引已删除');
+        } catch (error) {
+          const message = error?.data?.error?.message
+            || (error?.status === 409 ? '索引正在构建中，请先取消索引再删除。' : '删除索引失败。');
+          setDeleteIndexError(message);
+        } finally {
+          setIndexBusy(false);
+        }
+      }, [indexBusy, refreshIndex, flashHint]);
+
       const previewResult = useCallback(async (item) => {
         if (!item?.file) return;
         const seq = ++contextPreviewSeqRef.current;
@@ -3255,9 +3294,10 @@
       const lastResultRef = useRef(null);
       const resultQueryRef = useRef({ kind: 'find', word: '', scope: 'idx' });
 
-      /* Keep the last *filled* result so 查找结果 can reopen it. */
+      /* Keep the last *filled* result so 查找结果 can reopen it.
+         正在加载的空快照不缓存：关闭后重开会永远卡在“正在搜索…”。 */
       useEffect(() => {
-        if (resultWin !== null) lastResultRef.current = resultWin;
+        if (resultWin !== null && resultWin.loading !== true) lastResultRef.current = resultWin;
       }, [resultWin]);
 
       const loadResultPreview = useCallback(async (hit) => {
@@ -3343,14 +3383,19 @@
 
       /** Show the window right away (with `正在搜索…` when loading). */
       const openResultWindow = useCallback((next) => {
+        const req = ++resultReqRef.current;
         resultQueryRef.current = { kind: next.kind, word: next.word, scope: next.scope };
         previewSeqRef.current += 1;
         setResultWinPreview(null);
         setResultWin({ selected: -1, hits: [], loading: false, note: '', error: null, ...next });
+        return req;
       }, []);
 
-      /** Fill a window that is already open (keeps its position/size). */
-      const fillResultWindow = useCallback((next) => {
+      /** Fill a window that is already open (keeps its position/size).
+       *  req 是发起查询时拿到的序号：旧查询的晚到响应直接丢弃，不能覆盖新结果，
+       *  也不能把用户已经关掉的结果窗重新弹出来。 */
+      const fillResultWindow = useCallback((next, req) => {
+        if (req !== undefined && req !== resultReqRef.current) return;
         resultQueryRef.current = { kind: next.kind, word: next.word, scope: next.scope };
         previewSeqRef.current += 1;
         setResultWinPreview(null);
@@ -3372,6 +3417,8 @@
       }, [flashStatus]);
 
       const closeResultWindow = useCallback(() => {
+        resultReqRef.current += 1;
+        previewSeqRef.current += 1;
         setResultWin(null);
         setResultWinPreview(null);
       }, []);
@@ -3427,12 +3474,12 @@
         const title = titles[scopeId] || '';
         /* The window appears immediately with the spinner: the reader must see
            that the click did something (original behaviour). */
-        openResultWindow({ title, kind: 'find', word: query, scope: scopeId, loading: true });
+        const req = openResultWindow({ title, kind: 'find', word: query, scope: scopeId, loading: true });
         try {
           if (scopeId === 'file') {
             const model = adapterRef.current?.raw.getModel();
             if (!model) {
-              fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits: [], note: '还没有打开文件。' });
+              fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits: [], note: '还没有打开文件。' }, req);
               return;
             }
             let re;
@@ -3440,7 +3487,7 @@
               const source = flags.regex ? query : escapeRegExp(query);
               re = new RegExp(flags.word ? `\\b(?:${source})\\b` : source, flags.caseSensitive ? 'u' : 'iu');
             } catch {
-              fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits: [], note: '正则表达式无效' });
+              fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits: [], note: '正则表达式无效' }, req);
               return;
             }
             const hits = [];
@@ -3448,7 +3495,7 @@
               const text = model.getLineContent(line);
               if (re.test(text)) hits.push({ file: rel, line, text: text.trim().slice(0, 200), word: query });
             }
-            fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits });
+            fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits }, req);
             if (hits.length > 0) void loadResultPreview(hits[0]);
             return;
           }
@@ -3458,8 +3505,9 @@
               ? `/grep?q=${encodeURIComponent(query)}&limit=300${grepFlags}&dir=${encodeURIComponent(dir)}`
               : `/grep?q=${encodeURIComponent(query)}&limit=300${grepFlags}`;
             const data = await api(scopeQuery, undefined, sessionRef.current);
+            if (req !== resultReqRef.current) return;
             if (data?.error === 'invalid_regex') {
-              fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits: [], note: '正则表达式无效' });
+              fillResultWindow({ title, kind: 'find', word: query, scope: scopeId, hits: [], note: '正则表达式无效' }, req);
               return;
             }
             const hits = (Array.isArray(data?.hits) ? data.hits : [])
@@ -3467,7 +3515,7 @@
             const finalTitle = scopeId === 'global'
               ? ['全文匹配', summariseRefs(hits)].filter(Boolean).join(' · ')
               : title;
-            fillResultWindow({ title: finalTitle, kind: 'find', word: query, scope: scopeId, hits });
+            fillResultWindow({ title: finalTitle, kind: 'find', word: query, scope: scopeId, hits }, req);
             if (hits.length > 0) void loadResultPreview(hits[0]);
             return;
           }
@@ -3479,6 +3527,7 @@
             api(`/references?name=${encodeURIComponent(query)}&path=${encodeURIComponent(active)}&limit=1000&kind=${encodeURIComponent(knownKind)}`, undefined, sessionRef.current),
             api(`/definition?name=${encodeURIComponent(query)}&path=${encodeURIComponent(active)}&line=${activeLine}&column=${cursorRef.current.column}`, undefined, sessionRef.current).catch(() => null),
           ]);
+          if (req !== resultReqRef.current) return;
           if (defData && Array.isArray(defData.definitions) && defData.definitions.length > 0) {
             data.definitions = defData.definitions;
           }
@@ -3486,21 +3535,23 @@
             fillResultWindow({
               title: '索引', kind: 'find', word: query, scope: scopeId, hits: [],
               note: '没有可用的索引 —— 本项目查找需要索引。点状态栏「建立索引」，或切到「本目录」按文本查找。',
-            });
+            }, req);
             return;
           }
           const defs = (Array.isArray(data?.definitions) ? data.definitions : []).map((item) => toDefinitionHit(item, query));
           const refs = (Array.isArray(data?.references) ? data.references : []).map((item) => toReferenceHit(item, query));
           const hits = await fillHitText(defs.concat(refs));
+          if (req !== resultReqRef.current) return;
           fillResultWindow({
             title: ['索引', summariseRefs(refs)].filter(Boolean).join(' · '),
             kind: 'find',
             word: query,
             scope: scopeId,
             hits,
-          });
+          }, req);
           if (hits.length > 0) void loadResultPreview(hits[0]);
         } catch (error) {
+          if (req !== resultReqRef.current) return;
           setResultWin((previous) => (previous ? {
             ...previous, loading: false, error: errorText(error, tRef.current),
           } : previous));
@@ -3516,6 +3567,7 @@
         }
         const keep = options.keepWindow === true;
         const active = activeRef.current;
+        const req = ++resultReqRef.current;
         if (keep) setResultWin((previous) => (previous ? { ...previous, loading: true, error: null } : previous));
         try {
           const activeLine = Number(options.line) || cursorRef.current.line;
@@ -3525,6 +3577,7 @@
             api(`/references?name=${encodeURIComponent(query)}&path=${encodeURIComponent(active)}&limit=${kind === 'defs' ? 400 : 1000}&kind=${encodeURIComponent(knownKind)}`, undefined, sessionRef.current),
             api(`/definition?name=${encodeURIComponent(query)}&path=${encodeURIComponent(active)}&line=${activeLine}&column=${cursorRef.current.column}`, undefined, sessionRef.current).catch(() => null),
           ]);
+          if (req !== resultReqRef.current) return;
           if (defData && Array.isArray(defData.definitions) && defData.definitions.length > 0) {
             data.definitions = defData.definitions;
           }
@@ -3532,7 +3585,7 @@
             fillResultWindow({
               title: '', kind, word: query, scope: '', hits: [],
               note: '没有可用的索引 —— 请先点状态栏的「建立索引」。',
-            });
+            }, req);
             return;
           }
           const allDefs = Array.isArray(data?.definitions) ? data.definitions : [];
@@ -3550,6 +3603,7 @@
             const ordered = orderDefinitions(usable);
             const dropped = allDefs.length - usable.length;
             const hits = await fillHitText(ordered.map((item) => toDefinitionHit(item, query)));
+            if (req !== resultReqRef.current) return;
             if (hits.length === 1 && !keep) {
               closeResultWindow();
               await openFileAtRef.current?.(hits[0].file, hits[0].line);
@@ -3566,14 +3620,14 @@
               label || '',
               dropped > 0 ? `另有 ${dropped} 条同名定义类型不同未列出` : '',
             ].filter(Boolean).join(' · ');
-            fillResultWindow({ title, kind: 'defs', word: query, scope: '', hits });
+            fillResultWindow({ title, kind: 'defs', word: query, scope: '', hits }, req);
             if (hits.length > 0) void loadResultPreview(hits[0]);
             return;
           }
 
           /* callers: flat reference list, grouped by nothing — the original
              keeps it flat and puts the caller function name at the row head. */
-          const refs = allRefs;
+            const refs = allRefs;
           if (kind === 'callers' && refs.length > 0) {
             if (refs.length === 1 && !keep) {
               closeResultWindow();
@@ -3598,12 +3652,13 @@
               scope: '',
               hits: [],
               tree: { name: query, total: refs.length, callers },
-            });
+            }, req);
             const firstSite = callers[0]?.sites[0];
             if (firstSite) void loadResultPreview({ ...firstSite, word: query });
             return;
           }
           const hits = await fillHitText(refs.map((item) => toReferenceHit(item, query)));
+          if (req !== resultReqRef.current) return;
           if (hits.length === 1 && !keep) {
             closeResultWindow();
             await openFileAtRef.current?.(hits[0].file, hits[0].line);
@@ -3621,9 +3676,10 @@
             first ? `定义于 ${first.file}:${first.line}` : '',
             summariseRefs(refs, ['call']),
           ].filter(Boolean).join(' · ');
-          fillResultWindow({ title, kind: 'callers', word: query, scope: '', hits });
+          fillResultWindow({ title, kind: 'callers', word: query, scope: '', hits }, req);
           if (hits.length > 0) void loadResultPreview(hits[0]);
         } catch (error) {
+          if (req !== resultReqRef.current) return;
           setResultWin((previous) => (previous ? {
             ...previous, loading: false, error: errorText(error, tRef.current),
           } : previous));
@@ -4154,42 +4210,6 @@
 
       openAiRef.current = openAi;
 
-      const copyAiText = useCallback(async () => {
-        try {
-          await navigator.clipboard?.writeText(aiText);
-          setNotice({ kind: 'success', text: '提示词已复制；到 DSH 对话里粘贴发送。' });
-        } catch {
-          setNotice({ kind: 'error', text: '复制失败，请手动选择文本框内容。' });
-        }
-      }, [aiText]);
-
-      const sendAiToDsh = useCallback(async () => {
-        const sessions = ctx.get('sessions');
-        if (!sessions || !sessionId) {
-          await copyAiText();
-          return;
-        }
-        try {
-          await sessions.using(sessionId, { source: 'gateway' }, async (reference) => {
-            const binding = await reference.ready;
-            const result = await binding.session.prompt([{ type: 'text', text: aiText }], 'queue');
-            if (result && result.ok === false) {
-              throw new Error(result.error?.message ?? 'prompt rejected');
-            }
-          });
-          setNotice({ kind: 'success', text: '提示词已发送到当前 DSH 会话。' });
-          setAiOpen(false);
-          setMode('C');
-        } catch (error) {
-          setNotice({ kind: 'error', text: `发送失败：${errorText(error, tRef.current)}` });
-        }
-      }, [aiText, sessionId, ctx, copyAiText]);
-      /* ------------------------------------------------------------- AI panel */
-
-
-
-      const aiModelsKeyRef = useRef('');
-
       /* Original prompt library (actions.js PROMPTS), ported as a picker that
          fills the prompt box with the ask plus the code at the caret. */
       const applyAiPrompt = useCallback((id) => {
@@ -4208,105 +4228,6 @@
           code = lines.join('\n');
         }
         void promptToDsh(`${item.ask}\n\n位置：${activeRef.current}:${cursorRef.current.line}\n\`\`\`c\n${code}\n\`\`\`\n`);
-      }, [promptToDsh]);
-      const switchAiProvider = useCallback((provider) => {
-        const next = provider === 'remote' ? 'remote' : 'local';
-        setAiConfig((previous) => ({
-          ...previous,
-          provider: next,
-          baseUrl: AI_DEFAULTS[next].baseUrl,
-          model: AI_DEFAULTS[next].model,
-        }));
-      }, []);
-
-      const refreshAiModels = useCallback(async (announce = false) => {
-        const key = `${aiConfig.baseUrl}|${aiConfig.apiKey}`;
-        if (announce !== true && aiModelsKeyRef.current === key) return;
-        aiModelsKeyRef.current = key;
-        try {
-          const data = await api(
-            `/ai/models?baseUrl=${encodeURIComponent(aiConfig.baseUrl)}&apiKey=${encodeURIComponent(aiConfig.apiKey)}`,
-            undefined,
-            sessionRef.current,
-          );
-          const list = Array.isArray(data?.models) ? data.models : [];
-          setAiModels(list);
-          if (announce === true) {
-            flashStatus(list.length > 0 ? `可用模型 ${list.length} 个 —— 点模型框切换` : '这个端点没有返回模型列表', 'success');
-          }
-        } catch (error) {
-          aiModelsKeyRef.current = '';
-          if (announce === true) flashStatus(`读取模型列表失败：${errorText(error, tRef.current)}`, 'error');
-        }
-      }, [aiConfig.baseUrl, aiConfig.apiKey, flashStatus]);
-
-      useEffect(() => {
-        if (!aiOpen) return;
-        void refreshAiModels(false);
-      }, [aiOpen, refreshAiModels]);
-
-      /** Build the user message: the typed prompt plus the code at the caret
-       *  when the prompt does not already carry a fenced block. */
-      const aiPromptWithContext = useCallback((prompt) => {
-        const text = String(prompt || '').trim();
-        if (text === '' || text.includes('```')) return text;
-        const adapter = adapterRef.current;
-        const model = adapter?.raw.getModel();
-        if (!model) return text;
-        const selection = adapter?.getSelection?.()?.text ?? '';
-        let code = selection;
-        if (code === '') {
-          const line = Math.max(1, cursorRef.current.line);
-          const from = Math.max(1, line - 8);
-          const to = Math.min(model.getLineCount(), line + 8);
-          const lines = [];
-          for (let index = from; index <= to; index += 1) lines.push(model.getLineContent(index));
-          code = lines.join('\n');
-        }
-        return `${text}\n\n上下文：${activeRef.current}:${cursorRef.current.line}\n\`\`\`c\n${code}\n\`\`\`\n`;
-      }, []);
-
-      const askAi = useCallback(async (promptOverride) => {
-        if (aiBusy) return;
-        const prompt = aiPromptWithContext(promptOverride ?? aiText);
-        if (prompt === '') {
-          flashHint('先写一点要问的内容');
-          return;
-        }
-        const history = aiLog
-          .filter((entry) => entry.role === 'user' || entry.role === 'ai')
-          .slice(-8)
-          .map((entry) => ({ role: entry.role === 'ai' ? 'assistant' : 'user', content: entry.text }));
-        setAiLog((previous) => [...previous, { role: 'user', text: prompt, at: Date.now() }].slice(-40));
-        setAiBusy(true);
-        try {
-          const data = await api('/ai/chat', {
-            method: 'POST',
-            body: JSON.stringify({
-              baseUrl: aiConfig.baseUrl,
-              apiKey: aiConfig.apiKey,
-              model: aiConfig.model,
-              messages: [...history, { role: 'user', content: prompt }],
-            }),
-          }, sessionRef.current);
-          if (data?.ok !== true) throw new Error(data?.error || '请求失败');
-          setAiLog((previous) => [...previous, {
-            role: 'ai',
-            text: String(data.content || ''),
-            model: String(data.model || aiConfig.model || ''),
-            at: Date.now(),
-          }].slice(-40));
-        } catch (error) {
-          const reason = error?.data?.error || errorText(error, tRef.current);
-          setAiLog((previous) => [...previous, { role: 'error', text: reason, at: Date.now() }].slice(-40));
-        } finally {
-          setAiBusy(false);
-        }
-      }, [aiBusy, aiText, aiLog, aiConfig, aiPromptWithContext, flashHint]);
-      const askAiRaw = useCallback(async (prompt) => {
-        const sent = await promptToDsh(String(prompt));
-        if (!sent) throw new Error('没有发送到 DSH');
-        return '';
       }, [promptToDsh]);
 
       const closeAiEdit = useCallback(() => {
@@ -5195,12 +5116,39 @@ ${following.join('\n')}
         }
       }, []);
 
-      const reloadTab = useCallback(async (targetPath) => {
-        const tab = tabsRef.current.find((item) => item.path === targetPath);
-        if (!tab) return;
+      const reloadTab = useCallback(async (targetPath, options = {}) => {
+        const force = options && options.force === true;
+        const seq = ++reloadSeqRef.current;
+        const startTab = tabsRef.current.find((item) => item.path === targetPath);
+        if (!startTab) return;
+        const startRoot = rootRef.current?.root || '';
+        const startActive = activeRef.current === startTab.path;
+        let startAlt = null;
+        if (force && startActive) {
+          try { startAlt = adapterRef.current?.raw?.getModel()?.getAlternativeVersionId?.() ?? null; } catch { startAlt = null; }
+        }
         try {
-          const data = await api(`/file?path=${encodeURIComponent(tab.path)}`, undefined, sessionRef.current);
+          const data = await api(`/file?path=${encodeURIComponent(startTab.path)}`, undefined, sessionRef.current);
+          /* 读盘期间状态可能变了：切换项目/关闭标签/又发起一次重载 → 丢弃这次响应。 */
+          if (seq !== reloadSeqRef.current) return;
+          if ((rootRef.current?.root || '') !== startRoot) return;
+          const tab = tabsRef.current.find((item) => item.path === targetPath);
+          if (!tab) return;
           const adapter = adapterRef.current;
+          /* 非显式重载：轮询等待期间用户开始输入（dirty）或标签版本已经变了，不能覆盖。 */
+          if (!force && (tab.dirty || tab.baseVersion !== startTab.baseVersion)) return;
+          /* 显式重载（force）只跳过点击前的 dirty；读盘等待期间用户继续输入的内容不能被覆盖。 */
+          if (force && startActive && activeRef.current === tab.path) {
+            const model = adapter?.raw?.getModel?.();
+            if (model && startAlt !== null) {
+              let nowAlt = null;
+              try { nowAlt = model.getAlternativeVersionId(); } catch { nowAlt = null; }
+              if (nowAlt !== null && nowAlt !== startAlt) {
+                setNotice({ kind: 'warn', text: '重新加载期间内容有变化，已保留你的新输入；可以再点一次重新加载。' });
+                return;
+              }
+            }
+          }
           if (adapter && activeRef.current === tab.path) {
             const model = adapter.raw.getModel();
             if (model) {
@@ -5240,6 +5188,7 @@ ${following.join('\n')}
           clearDraft(tab);
           setConflict(null);
         } catch (error) {
+          if (seq !== reloadSeqRef.current) return;
           setNotice({ kind: 'error', text: errorText(error, tRef.current) });
         }
       }, []);
@@ -5255,10 +5204,15 @@ ${following.join('\n')}
           if (running) return;
           running = true;
           try {
-            const tab = tabsRef.current.find((item) => item.path === activePath);
-            if (!tab) return;
-            const info = await api(`/stat?path=${encodeURIComponent(tab.path)}`, undefined, sessionRef.current);
+            const tabPath = activePath;
+            const startedRoot = rootRef.current?.root || '';
+            if (!tabsRef.current.some((item) => item.path === tabPath)) return;
+            const info = await api(`/stat?path=${encodeURIComponent(tabPath)}`, undefined, sessionRef.current);
             if (!alive) return;
+            if ((rootRef.current?.root || '') !== startedRoot) return;
+            /* await 之后重新读最新标签：等待期间用户可能已经输入或保存。 */
+            const tab = tabsRef.current.find((item) => item.path === tabPath);
+            if (!tab) return;
             if (info.exists === false) {
               if (!tab.dirty) setNotice({ kind: 'warn', text: tRef.current('conflictMissing') });
               return;
@@ -5424,6 +5378,18 @@ ${following.join('\n')}
         document.addEventListener('pointerdown', onDown, true);
         return () => document.removeEventListener('pointerdown', onDown, true);
       }, [pathOpen]);
+
+      /* 删除索引确认框：Esc 取消。 */
+      useEffect(() => {
+        if (!deleteIndexOpen) return undefined;
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          setDeleteIndexOpen(false);
+        };
+        window.addEventListener('keydown', onKey, true);
+        return () => window.removeEventListener('keydown', onKey, true);
+      }, [deleteIndexOpen]);
 
       useEffect(() => {
         if (floatBar === null) return undefined;
@@ -5717,12 +5683,7 @@ const topbar = h('header', { className: 'sl-topbar' },
         /* 品牌本身就是下拉入口：点开一个小菜单，可以关闭/重启 SourceLook
            （关闭 = setMode('D')，整层隐藏并恢复 DSH 几何；Ctrl+Alt+S 可切回）。 */
         h(SlMenu, {
-          label: h('span', { className: 'sl-brand-name' },
-            h('span', { className: 'sl-brand-hot' }, 'S'),
-            h('span', {}, 'ource'),
-            h('span', { className: 'sl-brand-hot green' }, 'L'),
-            h('span', {}, 'ook'),
-          ),
+          label: h('span', { className: 'sl-brand-name' }, 'SourceLook'),
           title: 'SourceLook',
           className: 'sl-brand',
           items: [
@@ -5752,7 +5713,7 @@ const topbar = h('header', { className: 'sl-topbar' },
           onClick: () => {
             const rect = pathBtnRef.current?.getBoundingClientRect();
             if (rect) {
-              const width = 420;
+              const width = 480;
               setPathAnchor({
                 left: Math.max(8, Math.min(Math.round(rect.left), Math.round(window.innerWidth - width - 12))),
                 top: Math.round(rect.bottom + 6),
@@ -5806,8 +5767,16 @@ const topbar = h('header', { className: 'sl-topbar' },
             'aria-label': '查找结果',
             disabled: lastResultRef.current === null && results === null,
             onClick: () => {
-              if (lastResultRef.current !== null) {
-                setResultWin(lastResultRef.current);
+              const last = lastResultRef.current;
+              if (last !== null) {
+                setResultWin(last);
+                /* 关窗会清空预览：重开时把当前选中项的预览重新加载回来。 */
+                const hits = Array.isArray(last.hits) ? last.hits : [];
+                const treeSite = last.tree?.callers?.[0]?.sites?.[0];
+                const picked = hits.length > 0
+                  ? hits[Math.max(0, Math.min(hits.length - 1, Number(last.selected) >= 0 ? Number(last.selected) : 0))]
+                  : treeSite;
+                if (picked) void loadResultPreview({ ...picked, word: picked.word || last.word || '' });
                 return;
               }
               if (results === null) return;
@@ -6064,7 +6033,6 @@ h('button', {
             });
           }
         },
-        onShowRefs: (word) => { void findReferencesRef.current?.(word); },
         aiConfig,
         t,
       }) : null;
@@ -6106,7 +6074,7 @@ h('button', {
         h('div', { className: 'sl-banner-actions' },
           conflict.missing !== true ? h('button', {
             type: 'button', className: 'sl-btn',
-            onClick: () => void reloadTab(conflict.path),
+            onClick: () => void reloadTab(conflict.path, { force: true }),
           }, t('reload')) : null,
           h('button', {
             type: 'button', className: 'sl-btn primary',
@@ -6847,7 +6815,7 @@ h('button', {
             onClick: () => setAboutOpen(false),
           }, h(Icon, { name: 'close', size: 14 })),
         ),
-        h('p', { className: 'sl-about-lead' }, 'KernelSight 风格的离线代码阅读器，跑在 DeepSeek Harness 的浮层里。'),
+        h('p', { className: 'sl-about-lead' }, '离线代码阅读器，跑在 DeepSeek Harness 的浮层里。'),
         h('dl', { className: 'sl-about-facts' },
           h('dt', {}, '插件版本'), h('dd', {}, `${PLUGIN_VERSION} · ${BUILD_TAG}`),
           h('dt', {}, '编辑器'), h('dd', {}, 'Monaco · tree-sitter 索引'),
@@ -7237,126 +7205,6 @@ h('button', {
         ),
       )) : null;
 
-      const aiPanel = aiOpen ? h('aside', { className: 'sl-ai-panel', 'aria-label': 'AI 助手' },
-        h('div', { className: 'sl-ai-head' },
-          h('span', { className: 'sl-ai-title' }, 'AI 助手'),
-          h('span', { className: 'sl-ai-model', title: aiConfig.model || '(未设模型)' }, aiConfig.model || '(未设模型)'),
-          h('button', {
-            type: 'button',
-            className: `sl-icon-btn tiny${aiShowConfig ? ' active' : ''}`,
-            title: '模型设置',
-            onClick: () => setAiShowConfig((value) => !value),
-          }, '⚙'),
-          h('button', {
-            type: 'button', className: 'sl-icon-btn', title: '关闭',
-            onClick: () => setAiOpen(false),
-          }, h(Icon, { name: 'close', size: 13 })),
-        ),
-        aiShowConfig ? h('div', { className: 'sl-ai-config' },
-          h('label', { className: 'sl-ai-field' },
-            h('span', {}, '来源'),
-            h('select', {
-              value: aiConfig.provider,
-              onChange: (event) => switchAiProvider(event.target.value),
-            },
-            h('option', { value: 'local' }, '本地 Ollama'),
-            h('option', { value: 'remote' }, 'OpenAI 兼容 API'),
-            ),
-          ),
-          h('label', { className: 'sl-ai-field' },
-            h('span', {}, 'Base URL'),
-            h('input', {
-              value: aiConfig.baseUrl,
-              spellCheck: false,
-              onChange: (event) => setAiConfig((previous) => ({ ...previous, baseUrl: event.target.value })),
-            }),
-          ),
-          h('label', { className: 'sl-ai-field' },
-            h('span', {}, '模型'),
-            h('div', { className: 'sl-ai-modelrow' },
-              h('input', {
-                value: aiConfig.model,
-                list: 'sl-ai-models',
-                spellCheck: false,
-                onChange: (event) => setAiConfig((previous) => ({ ...previous, model: event.target.value })),
-              }),
-              h('button', {
-                type: 'button', className: 'sl-icon-btn tiny', title: '从服务读取可用模型',
-                onClick: () => { void refreshAiModels(true); },
-              }, h(Icon, { name: 'refresh', size: 12 })),
-            ),
-          ),
-          h('label', { className: 'sl-ai-field' },
-            h('span', {}, 'API Key'),
-            h('input', {
-              type: 'password',
-              value: aiConfig.apiKey,
-              spellCheck: false,
-              placeholder: '留空则不发送 Authorization',
-              onChange: (event) => setAiConfig((previous) => ({ ...previous, apiKey: event.target.value })),
-            }),
-          ),
-          h('p', { className: 'sl-ai-note' }, 'Key 只留在本机 localStorage，并按请求转发；不会写到工程里。'),
-          h('div', { className: 'sl-ai-actions', style: { marginTop: '2px' } },
-            h('button', {
-              type: 'button', className: 'sl-btn',
-              disabled: aiLog.length === 0,
-              onClick: () => setAiLog([]),
-            }, '清空记录'),
-          ),
-        ) : null,
-        h('div', { className: 'sl-ai-log', ref: aiLogRef },
-          aiLog.length === 0
-            ? h('div', { className: 'sl-ai-empty' }, '问点什么吧。发送时会自动带上当前光标附近的代码。')
-            : aiLog.map((entry, index) => h('div', { key: index, className: `sl-ai-msg ${entry.role}` },
-              h('div', { className: 'sl-ai-msg-head' },
-                entry.role === 'user' ? '你' : (entry.role === 'ai' ? `AI · ${entry.model || ''}` : '错误')),
-              h('div', { className: 'sl-ai-msg-body' }, entry.text),
-              )),
-          aiBusy ? h('div', { className: 'sl-ai-msg ai pending' }, '思考中…') : null,
-        ),
-        h('div', { className: 'sl-ai-kinds' },
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('usage', aiWord) }, '解释用途'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('explain', aiWord) }, '解释逻辑'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('risk', aiWord) }, '风险点'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('bugs', aiWord) }, '找 bug'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('flow', aiWord) }, '整段流程'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('macro', aiWord) }, '展开宏'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('callers', aiWord) }, '谁调用了它'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('file', aiWord) }, '导读本文件'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => openAi('comment', aiWord) }, '加注释'),
-        ),
-        h('textarea', {
-          className: 'sl-ai-text',
-          value: aiText,
-          spellCheck: false,
-          placeholder: '提示词（可编辑）… Ctrl+Enter 发送',
-          'aria-label': 'AI 提示词',
-          onChange: (event) => setAiText(event.target.value),
-          onKeyDown: (event) => {
-            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-              event.preventDefault();
-              void askAi();
-            }
-          },
-        }),
-        h('p', { className: 'sl-ai-note' },
-          `当前提供方：${aiConfig.provider === 'local' ? '本地 Ollama' : 'OpenAI 兼容 API'}`
-          + `${aiConfig.model ? ` · ${aiConfig.model}` : ''}。发送只在你点按钮/按 Ctrl+Enter 时发生。`),
-        h('div', { className: 'sl-ai-actions' },
-          h('button', {
-            type: 'button', className: 'sl-btn primary',
-            disabled: aiBusy || aiText.trim() === '',
-            onClick: () => { void askAi(); },
-          }, aiBusy ? '思考中…' : '发送'),
-          h('button', { type: 'button', className: 'sl-btn', onClick: () => void copyAiText() }, '复制提示词'),
-          h('button', {
-            type: 'button', className: 'sl-btn', title: '把提示词作为当前 DSH 会话的一条消息发出去',
-            onClick: () => void sendAiToDsh(),
-          }, '发送到 DSH'),
-        ),
-        h('datalist', { id: 'sl-ai-models' }, aiModels.map((id) => h('option', { key: id, value: id }))),
-      ) : null;
 
 
 
@@ -7446,53 +7294,126 @@ h('button', {
         }, '收起')
         : null,
       ) : null;
+      const indexPath = indexInfo?.indexPath || '';
+      const indexBadgeText = indexState === 'ready' ? '已建立' : (indexState === 'building' ? '构建中' : '未建立');
+      const indexActionText = indexState === 'building' ? '取消' : (indexState === 'ready' ? '刷新' : '创建');
+      const copyPathLine = async (value, what) => {
+        if (!value) return;
+        try {
+          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            throw new Error('clipboard unavailable');
+          }
+          await navigator.clipboard.writeText(value);
+          flashHint(`已复制${what}`);
+        } catch {
+          flashHint('复制失败', 'error');
+        }
+      };
       const pathPopover = pathOpen ? h('div', {
         className: 'sl-path-pop',
         style: { left: `${pathAnchor.left}px`, top: `${pathAnchor.top}px` },
         onMouseDown: (event) => event.stopPropagation(),
       },
       h('div', { className: 'sl-path-pop-head' },
-        h('span', { className: 'sl-path-pop-title' }, '项目目录'),
-        h('div', { className: 'sl-path-pop-head-actions' },
-          h('button', {
-            type: 'button',
-            className: 'sl-path-copy',
-            title: '复制完整路径',
-            disabled: (rootInfo?.root ?? '') === '',
-            onClick: () => {
-              void navigator.clipboard?.writeText(rootInfo?.root ?? '');
-              flashHint('已复制路径');
-            },
-          }, '复制路径'),
-          h('button', {
-            type: 'button', className: 'sl-icon-btn tiny', title: '关闭',
-            onClick: () => setPathOpen(false),
-          }, h(Icon, { name: 'close', size: 12 })),
-        ),
+        h('span', { className: 'sl-path-pop-title' }, '项目与索引'),
+        h('button', {
+          type: 'button', className: 'sl-icon-btn tiny', title: '关闭',
+          onClick: () => setPathOpen(false),
+        }, h(Icon, { name: 'close', size: 12 })),
       ),
-      h('div', {
-        className: `sl-path-pop-path idx-${indexState}`,
-        title: rootInfo?.root ?? '',
-      }, rootInfo?.root || '未打开项目'),
-      h('div', { className: 'sl-path-pop-actions' },
-        h('button', {
-          type: 'button', className: 'sl-btn',
-          onClick: () => {
-            setPathOpen(false);
-            openProjectMenu();
-          },
-        }, '切换项目…'),
-        h('button', {
-          type: 'button',
-          className: `sl-btn idx-btn idx-${indexState}`,
-          disabled: indexBusy === true,
-          title: indexState === 'ready' ? '重建符号索引' : indexState === 'building' ? '取消当前索引' : '为当前项目建立符号索引',
-          onClick: () => {
-            setPathOpen(false);
-            if (indexInfo?.building === true) void cancelIndex();
-            else void startIndex();
-          },
-        }, indexState === 'building' ? '取消索引' : (indexState === 'ready' ? '刷新索引' : '创建索引')),
+      h('div', { className: 'sl-path-info' },
+        h('div', { className: 'sl-path-item' },
+          h('div', { className: 'sl-path-item-head' },
+            h('span', { className: 'sl-path-label' }, '项目目录'),
+            h('button', {
+              type: 'button', className: 'sl-path-copy', title: '复制项目目录路径',
+              disabled: !(rootInfo?.root),
+              onClick: () => copyPathLine(rootInfo?.root || '', '项目目录路径'),
+            }, '复制'),
+          ),
+          h('div', {
+            className: `sl-path-value idx-${indexState}`,
+            title: rootInfo?.root || '',
+          }, rootInfo?.root || '未打开项目'),
+        ),
+        h('div', { className: 'sl-path-item' },
+          h('div', { className: 'sl-path-item-head' },
+            h('span', { className: 'sl-path-label' }, '索引文件'),
+            h('span', { className: `sl-path-badge idx-${indexState}` }, indexBadgeText),
+            h('button', {
+              type: 'button',
+              className: 'sl-path-act sl-path-del',
+              disabled: !(indexState === 'ready' && indexBusy !== true),
+              title: indexState === 'building'
+                ? '索引构建中，先取消索引再删除'
+                : (indexState === 'ready' ? '删除当前项目的索引文件' : '当前项目还没有索引'),
+              onClick: () => {
+                setPathOpen(false);
+                setDeleteIndexError('');
+                setDeleteIndexOpen(true);
+              },
+            }, '删除'),
+            h('button', {
+              type: 'button',
+              className: `sl-path-act sl-path-refresh idx-${indexState}`,
+              disabled: indexBusy === true,
+              title: indexState === 'ready' ? '重建符号索引' : indexState === 'building' ? '取消当前索引' : '为当前项目建立符号索引',
+              onClick: () => {
+                setPathOpen(false);
+                if (indexInfo?.building === true) void cancelIndex();
+                else void startIndex();
+              },
+            }, indexActionText),
+            h('button', {
+              type: 'button', className: 'sl-path-copy', title: '复制索引文件路径',
+              disabled: indexPath === '',
+              onClick: () => copyPathLine(indexPath, '索引文件路径'),
+            }, '复制'),
+          ),
+          h('div', {
+            className: 'sl-path-value sl-path-index',
+            title: indexPath,
+          }, indexPath || '尚未生成索引文件'),
+        ),
+      )) : null;
+
+      const deleteIndexDialog = deleteIndexOpen ? h('div', {
+        className: 'sl-overlay',
+        role: 'presentation',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) setDeleteIndexOpen(false);
+        },
+      },
+      h('div', { className: 'sl-about sl-confirm', role: 'dialog', 'aria-modal': 'true', 'aria-label': '删除索引' },
+        h('div', { className: 'sl-about-head' },
+          h('div', { className: 'sl-about-brand', style: { fontSize: '16px' } }, '删除索引'),
+          h('button', {
+            type: 'button', className: 'sl-icon-btn', title: '关闭',
+            onClick: () => setDeleteIndexOpen(false),
+          }, h(Icon, { name: 'close', size: 14 })),
+        ),
+        h('p', { className: 'sl-about-lead' }, '确定要删除当前项目的索引吗？只删除索引文件，不会删除项目目录和源码。'),
+        h('div', { className: 'sl-confirm-paths' },
+          h('div', { className: 'sl-confirm-row' },
+            h('span', { className: 'sl-path-label' }, '索引文件'),
+            h('div', { className: 'sl-confirm-value' }, indexPath || '—'),
+          ),
+        ),
+        h('p', { className: 'sl-about-note' }, '删除后可以随时重新创建索引；排除/保留范围配置会保留。'),
+        deleteIndexError !== ''
+          ? h('div', { className: 'sl-confirm-error', role: 'alert' }, deleteIndexError)
+          : null,
+        h('div', { className: 'sl-about-actions', style: { gap: '8px' } },
+          h('button', {
+            type: 'button', className: 'sl-btn',
+            onClick: () => { setDeleteIndexError(''); setDeleteIndexOpen(false); },
+          }, '取消'),
+          h('button', {
+            type: 'button', className: 'sl-btn sl-btn-danger',
+            disabled: indexBusy === true,
+            onClick: () => { void deleteIndexNow(); },
+          }, indexBusy === true ? '删除中…' : '删除索引'),
+        ),
       )) : null;
 
 
@@ -7517,7 +7438,7 @@ h('button', {
           colorPanel,
           enhancePanel,
           pathPopover,
-          aiPanel,
+          deleteIndexDialog,
           gotoLine !== null ? h('div', {
             className: 'sl-overlay',
             role: 'presentation',
@@ -7765,7 +7686,10 @@ h('button', {
             onKind: (kind) => { rerunResult(kind, resultWin?.word ?? '', kind === 'find' ? (resultWin?.scope || 'idx') : undefined); },
             onScope: (scope) => { void runFind(scope, resultWin?.word ?? ''); },
             onQuery: (word) => {
-              if ((resultWin?.kind ?? 'find') === 'find') { void runFind('idx', word); return; }
+              if ((resultWin?.kind ?? 'find') === 'find') {
+                void runFind(resultWin?.scope || 'idx', word);
+                return;
+              }
               rerunResult(resultWin?.kind ?? 'find', word, resultWin?.scope);
             },
             onOpen: (hit) => {
@@ -7797,6 +7721,7 @@ h('button', {
             open: symbolOpen,
             query: symbolQuery,
             results: symbolResults,
+            resultQuery: symbolResultQuery,
             loading: symbolLoading,
             error: symbolError,
             needsIndex: symbolNeedsIndex,
@@ -7831,8 +7756,8 @@ h('button', {
           'aria-label': t('openApp'),
         }, h('img', {
           className: 'sl-pill-icon',
-          /* 原版 KernelSight 标题栏左侧那张 app 图标（64px 缩放版，随 vendor 静态路由发出）。 */
-          src: `${API}/vendor/kernelsight.png`,
+          /* 标题栏左侧那张 app 图标（64px 缩放版，随 vendor 静态路由发出）。 */
+          src: `${API}/vendor/sourcelook.png`,
           alt: '',
           draggable: false,
         })) : null,

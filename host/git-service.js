@@ -16,6 +16,9 @@ const TIMEOUT = 25000;
 const MAX_BUFFER = 48 * 1024 * 1024;
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const ZERO_SHA = /^0+$/;
+/* 提交 ID 只允许完整的 40/64 位十六进制（SHA-1 / SHA-256）：
+   防止把 --output=... 之类的 Git 选项当 revision 传进去。 */
+const COMMIT_SHA = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 
 const GIT_CANDIDATES = process.platform === 'win32'
   ? [
@@ -171,10 +174,12 @@ function parseLinePorcelain(out) {
   return rec;
 }
 
-async function blameLine(repoRoot, relPath, line) {
-  const out = await git(repoRoot, [
-    'blame', '--line-porcelain', '-M', '-C', '-C', '-L', `${line},${line}`, '--', relPath,
-  ]);
+async function blameLine(repoRoot, relPath, line, revision) {
+  const args = ['blame', '--line-porcelain', '-M', '-C', '-C', '-L', `${line},${line}`];
+  /* 可选 revision：合并回溯时必须 blame 父提交里的那一行，不能 blame 当前 HEAD。 */
+  if (revision) args.push(revision);
+  args.push('--', relPath);
+  const out = await git(repoRoot, args);
   return parseLinePorcelain(out);
 }
 
@@ -193,21 +198,17 @@ async function fileAt(repoRoot, sha, relPath) {
   }
 }
 
-/** Find the line in `text` that equals `wanted`, closest to `near` (1-based). */
-function nearestLine(text, wanted, near) {
+/** All lines in `text` equal to `wanted`, ordered by distance from `near` (1-based). */
+function matchingLines(text, wanted, near) {
   const lines = String(text).split('\n');
   const target = String(wanted).trim();
-  let best = -1;
-  let bestDistance = Infinity;
+  const hits = [];
   for (let i = 0; i < lines.length; i += 1) {
     if (lines[i].trim() !== target) continue;
-    const distance = Math.abs((i + 1) - near);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = i + 1;
-    }
+    hits.push({ line: i + 1, distance: Math.abs((i + 1) - near) });
   }
-  return best;
+  hits.sort((a, b) => a.distance - b.distance);
+  return hits.map((item) => item.line);
 }
 
 /**
@@ -227,16 +228,19 @@ async function resolveMerge(repoRoot, relPath, rec, firstParents) {
     let next = null;
     for (const parent of parents) {
       const text = await fileAt(repoRoot, parent, relPath);
-      const line = nearestLine(text, wanted, current.origLine);
-      if (line <= 0) continue;
-      try {
-        const candidate = await blameLine(repoRoot, relPath, line);
-        if (candidate && candidate.sha && !ZERO_SHA.test(candidate.sha)
-          && (candidate.lineText || '').trim() === wanted.trim()) {
-          next = candidate;
-          break;
-        }
-      } catch { /* try next parent */ }
+      const lines = matchingLines(text, wanted, current.origLine);
+      for (const line of lines) {
+        try {
+          const candidate = await blameLine(repoRoot, relPath, line, parent);
+          if (candidate && candidate.sha && !ZERO_SHA.test(candidate.sha)
+            && candidate.sha !== current.sha
+            && (candidate.lineText || '').trim() === wanted.trim()) {
+            next = candidate;
+            break;
+          }
+        } catch { /* try next matching line / parent */ }
+      }
+      if (next !== null) break;
     }
     if (next === null) break;
     via.push(current.sha);
@@ -279,7 +283,7 @@ async function commitDetail(repoRoot, sha) {
     committedAt: Number(parts[7] || 0),
     subject: parts[8] || '',
     body: (parts[9] || '').trim(),
-    parents: String(parts[10] || '').trim().split(/s+/).filter(Boolean),
+    parents: String(parts[10] || '').trim().split(/\s+/).filter(Boolean),
   };
   commitCache.set(sha, detail);
   if (commitCache.size > 200) commitCache.clear();
@@ -329,39 +333,6 @@ async function followups(repoRoot, relPath, line, limit) {
   } catch {
     return [];
   }
-}
-
-function parseUnifiedDiff(out) {
-  const hunks = [];
-  let current = null;
-  let oldNo = 0;
-  let newNo = 0;
-  for (const line of String(out).split('\n')) {
-    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (hunk) {
-      oldNo = Number(hunk[1]);
-      newNo = Number(hunk[3]);
-      current = { oldStart: oldNo, newStart: newNo, rows: [] };
-      hunks.push(current);
-      continue;
-    }
-    if (current === null) continue;
-    if (line.startsWith('\\')) continue; // "\ No newline at end of file"
-    const tag = line[0];
-    const text = line.slice(1);
-    if (tag === ' ') {
-      current.rows.push({ type: 'same', oldNo, newNo, old: text, new: text });
-      oldNo += 1;
-      newNo += 1;
-    } else if (tag === '-') {
-      current.rows.push({ type: 'del', oldNo, newNo: 0, old: text, new: '' });
-      oldNo += 1;
-    } else if (tag === '+') {
-      current.rows.push({ type: 'add', oldNo: 0, newNo, old: '', new: text });
-      newNo += 1;
-    }
-  }
-  return hunks;
 }
 
 async function numstat(repoRoot, from, to, relPath) {
@@ -558,6 +529,7 @@ async function resolveCommit(repo, relPath, sha, line) {
     value = rec.sha;
   }
   if (ZERO_SHA.test(value)) return { sha: '', reason: 'uncommitted' };
+  if (!COMMIT_SHA.test(value)) return { sha: '', reason: 'invalidSha' };
   return { sha: value, reason: '' };
 }
 
@@ -680,12 +652,17 @@ async function compareFile(projectRoot, rel, sha, file, line, hl) {
     }
     const parsed = splitDiffFiles(raw);
     const hit = parsed.files[0] || { path: target, hunks: [], binary: false, status: 'modified' };
+    const rawLimit = 2 * 1024 * 1024;
+    const rawTruncated = raw.length > rawLimit;
     cached = {
       path: hit.path || target,
       hunks: hit.hunks,
-      raw: raw.length > 2 * 1024 * 1024 ? raw.slice(0, 2 * 1024 * 1024) : raw,
+      raw: rawTruncated ? raw.slice(0, rawLimit) : raw,
       binary: hit.binary === true,
+      /* 两种截断分开报：hunks 超过 4000 行 vs raw 超过 2MB。 */
       truncated: parsed.truncated,
+      hunksTruncated: parsed.truncated === true,
+      rawTruncated,
     };
     fileDiffCache.set(key, cached);
     if (fileDiffCache.size > 80) fileDiffCache.clear();
@@ -703,6 +680,8 @@ async function compareFile(projectRoot, rel, sha, file, line, hl) {
     raw: cached.raw,
     binary: cached.binary,
     truncated: cached.truncated,
+    hunksTruncated: cached.hunksTruncated === true || cached.truncated === true,
+    rawTruncated: cached.rawTruncated === true,
     highlight,
   };
 }

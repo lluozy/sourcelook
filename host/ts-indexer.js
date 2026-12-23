@@ -283,8 +283,25 @@ function splitTop(s) {
   const out = [];
   let depth = 0;
   let start = 0;
+  let quote = '';
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
+    if (quote !== '') {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && s[i + 1] === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
     if (c === '(' || c === '[' || c === '{') depth++;
     else if (c === ')' || c === ']' || c === '}') depth--;
     else if (c === ',' && depth === 0) { out.push(s.slice(start, i)); start = i + 1; }

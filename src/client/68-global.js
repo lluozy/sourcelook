@@ -22,6 +22,7 @@
       const [symbols, setSymbols] = useState([]);
       const [files, setFiles] = useState([]);
       const [loading, setLoading] = useState(false);
+      const [resultQuery, setResultQuery] = useState('');
       const [loadingMore, setLoadingMore] = useState(false);
       const [more, setMore] = useState(false);
       const [error, setError] = useState(null);
@@ -30,13 +31,25 @@
       const bodyRef = useRef(null);
       const moreRef = useRef(null);
       const loadingMoreRef = useRef(false);
+      const moreSeqRef = useRef(0);
+      const moreRetryAtRef = useRef(0);
 
       useEffect(() => {
         if (collapsed || mode === 'tree') return undefined;
         let cancelled = false;
+        /* 过滤词/模式/会话变了：作废正在飞的翻页响应，并解除翻页锁。 */
+        moreSeqRef.current += 1;
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        moreRetryAtRef.current = 0;
         setLoading(true);
         setError(null);
         setMore(false);
+        setResultQuery('');
+        /* 过滤词一改就作废旧列表：debounce/请求期间的旧结果既不能显示也不能被 Enter 打开。 */
+        setSymbols([]);
+        setFiles([]);
+        const filterKey = `${mode}\u0000${filter}`;
         const timer = window.setTimeout(async () => {
           try {
             if (mode === 'symbols') {
@@ -53,6 +66,7 @@
               if (cancelled) return;
               setSymbols(Array.isArray(data?.rows) ? data.rows : Array.isArray(data?.symbols) ? data.symbols : []);
               setMore(data?.more === true);
+              setResultQuery(filterKey);
             } else {
               let data;
               try {
@@ -64,6 +78,7 @@
               if (cancelled) return;
               setFiles(Array.isArray(data?.rows) ? data.rows : []);
               setMore(data?.more === true);
+              setResultQuery(filterKey);
             }
           } catch (err) {
             if (!cancelled) setError(errorText(err, t));
@@ -81,8 +96,10 @@
 
       const loadMore = useCallback(async () => {
         if (collapsed || mode === 'tree' || loading || loadingMore || loadingMoreRef.current || !more) return;
+        if (Date.now() < moreRetryAtRef.current) return;
         const start = mode === 'symbols' ? symbols.length : files.length;
         if (start === 0) return;
+        const seq = ++moreSeqRef.current;
         loadingMoreRef.current = true;
         setLoadingMore(true);
         try {
@@ -94,20 +111,26 @@
           } catch (error) {
             if (error?.status === 404) {
               /* Host predates paging: stop asking, the first page is all we have. */
-              setMore(false);
+              if (seq === moreSeqRef.current) setMore(false);
               return;
             }
             throw error;
           }
+          /* 过滤器/模式已经变过：旧请求的补充页不能拼到新列表里。 */
+          if (seq !== moreSeqRef.current) return;
           const rows = Array.isArray(data?.rows) ? data.rows : [];
           if (mode === 'symbols') setSymbols((previous) => previous.concat(rows));
           else setFiles((previous) => previous.concat(rows));
           setMore(data?.more === true && rows.length > 0);
         } catch {
-          /* transient: the next scroll retries */
+          if (seq !== moreSeqRef.current) return;
+          /* 出错后退避一小段时间，避免哨兵一直在视口里时反复立刻重试。 */
+          moreRetryAtRef.current = Date.now() + 2000;
         } finally {
-          loadingMoreRef.current = false;
-          setLoadingMore(false);
+          if (seq === moreSeqRef.current) {
+            loadingMoreRef.current = false;
+            setLoadingMore(false);
+          }
         }
       }, [collapsed, mode, loading, loadingMore, more, symbols.length, files.length, filter, sessionId]);
 
@@ -202,6 +225,19 @@
                   if (group.items.length > 1) toggleGroup(group.key);
                   onPreview?.({ name: group.name, file: group.items[0].file, line: group.items[0].line, kind: group.kind });
                 },
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    const first = group.items[0];
+                    if (first) onOpen(first.file, first.line, group.name);
+                    return;
+                  }
+                  if (event.key === ' ') {
+                    event.preventDefault();
+                    if (group.items.length > 1) toggleGroup(group.key);
+                    onPreview?.({ name: group.name, file: group.items[0].file, line: group.items[0].line, kind: group.kind });
+                  }
+                },
                 onDoubleClick: () => onOpen(group.items[0].file, group.items[0].line, group.name),
               },
               group.items.length > 1
@@ -223,6 +259,17 @@
                 className: 'sl-glb-row sl-glb-def',
                 title: `${item.file}:${item.line}\n单击预览，双击打开`,
                 onClick: () => onPreview?.({ name: group.name, file: item.file, line: item.line, kind: group.kind }),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    onOpen(item.file, item.line, group.name);
+                    return;
+                  }
+                  if (event.key === ' ') {
+                    event.preventDefault();
+                    onPreview?.({ name: group.name, file: item.file, line: item.line, kind: group.kind });
+                  }
+                },
                 onDoubleClick: () => onOpen(item.file, item.line, group.name),
               },
               h('span', { className: 'sl-glb-file' }, item.file || ''),
@@ -240,6 +287,18 @@
             className: `sl-glb-row sl-glb-file-row${file.rel === (selectedFile || activePath) ? ' active' : ''}`,
             title: `${file.rel}（单击选中，双击打开）`,
             onClick: () => { setSelectedFile(file.rel); onNote?.(`${file.rel}（双击打开）`); },
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                onOpen(file.rel, 1);
+                return;
+              }
+              if (event.key === ' ') {
+                event.preventDefault();
+                setSelectedFile(file.rel);
+                onNote?.(`${file.rel}（双击打开）`);
+              }
+            },
             onDoubleClick: () => onOpen(file.rel, 1),
           },
           h('span', { className: 'sl-glb-fileicon' }, h(Icon, { name: 'file', size: 13 })),
@@ -265,6 +324,7 @@
                 if (event.key === 'Escape') setFilter('');
                 if (event.key === 'Enter') {
                   event.preventDefault();
+                  if (loading || resultQuery !== `${mode}\u0000${filter}`) return;
                   if (mode === 'symbols' && groups.length > 0) {
                     const hit = groups[0].items[0];
                     onOpen(hit.file, hit.line, groups[0].name);

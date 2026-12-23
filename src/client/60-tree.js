@@ -68,6 +68,11 @@
         for (const entry of entries) {
           const isDir = entry.type === 'dir';
           const isOpen = isDir && expanded.has(entry.path);
+          const activate = () => {
+            if (entry.type === 'symlink') return;
+            if (isDir) toggleDir(entry.path);
+            else void onOpen(entry.path);
+          };
           out.push(h('div', {
             key: entry.path,
             role: 'button',
@@ -75,10 +80,11 @@
             className: `sl-tree-row${entry.path === activePath ? ' active' : ''}${entry.type === 'symlink' ? ' disabled' : ''}`,
             style: { paddingLeft: `${6 + depth * 14}px` },
             title: entry.path,
-            onClick: () => {
-              if (entry.type === 'symlink') return;
-              if (isDir) toggleDir(entry.path);
-              else void onOpen(entry.path);
+            onClick: activate,
+            onKeyDown: (event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return;
+              event.preventDefault();
+              activate();
             },
           },
           isDir

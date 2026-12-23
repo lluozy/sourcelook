@@ -1,7 +1,7 @@
 .sl-layer,
 .sl-layer * { box-sizing: border-box; }
 
-/* KernelSight palette. The whole UI keeps using --dsw-alias-* names so the
+/* SourceLook palette. The whole UI keeps using --dsw-alias-* names so the
  * existing rules do not need a second vocabulary, but inside SourceLook those
  * names resolve to the original reader's colours instead of DSH's theme. */
 .sl-layer {
@@ -22,8 +22,8 @@
   /* 窗口右上角的最小化/最大化/关闭按钮要占的宽度（3 个按钮 + 余量）。
      标题栏的右内边距统一用它，避免"帮助"被按钮盖住。 */
   --sl-win-controls: 150px;
-  /* 索引状态色：未建=红，已建=蓝，构建中=橙。标题栏路径、路径弹层、项目菜单共用。 */
-  --sl-idx-none: var(--dsw-alias-state-error-primary, #c0392b);
+  /* 索引状态色：未建=橙，已建=蓝（标题栏路径另用普通文本色），构建中=橙黄。 */
+  --sl-idx-none: #d97706;
   --sl-idx-ready: var(--dsw-alias-brand-primary, #005fb8);
   --sl-idx-building: var(--dsw-alias-state-warn-primary, #a06800);
   --sl-pane-hover: #dfe9f6;
@@ -1137,7 +1137,7 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
 }
 
 /* =====================================================================
-   KernelSight-style shell: topbar, symbol pane, global pane, context,
+   SourceLook-style shell: topbar, symbol pane, global pane, context,
    statusbar. The older titlebar/sidebar rules above stay for components
    that still use them; these selectors own the new layout.
    ===================================================================== */
@@ -1700,7 +1700,7 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
 .sl-about-actions { display: flex; justify-content: flex-end; }
 .sl-about-actions .sl-btn { min-width: 76px; justify-content: center; }
 
-/* Layout hardening after the KernelSight shell: the editor must yield to the
+/* Layout hardening after the SourceLook shell: the editor must yield to the
    right pane, and the window must never grow wider/taller than the layer. */
 .sl-brand { gap: 0; }
 .sl-topbar { overflow: hidden; gap: 5px; }
@@ -1829,7 +1829,7 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
 .sl-ctx-item:hover:not(:disabled) .sl-ctx-key { color: rgba(255,255,255,.75); }
 .sl-ctx-sep { height: 1px; margin: 4px 6px; background: var(--dsw-alias-border-l1); }
 
-/* ------------------------------------------------------- KernelSight themes
+/* ------------------------------------------------------- SourceLook themes
    Sepia / Mint / Graphite mirror the original palettes. Every theme only
    re-points the same variables the shell already consumes. */
 .sl-layer[data-sl-theme="sepia"] {
@@ -2045,7 +2045,7 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16825d) 10%, var(--dsw-alias-bg-base, #fff));
 }
 
-/* Visual calibration against the KernelSight reference: a slightly taller,
+/* Visual calibration against the SourceLook reference: a slightly taller,
    lighter topbar, larger menu/action text, 300px default symbol pane, denser
    code rows and a 36px tab strip. */
 .sl-topbar {
@@ -2133,7 +2133,7 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
 .sl-symbol-pane { max-width: 560px; }
 .sl-sym-row { height: 40px; }
 
-/* Final KernelSight calibration: wider default symbol pane, 40px symbol rows,
+/* Final SourceLook calibration: wider default symbol pane, 40px symbol rows,
    larger brand/menu, longer breadcrumb. */
 .sl-symbol-pane { max-width: 560px; }
 .sl-sym-row { height: 40px !important; }
@@ -2263,7 +2263,7 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
   .sl-top-path { font-size: 13px; }
 }
 
-/* KernelSight-style outlined symbol badges. */
+/* SourceLook-style outlined symbol badges. */
 .sl-kind {
   min-width: 20px;
   height: 18px;
@@ -2471,7 +2471,7 @@ html[data-sourcelook-mode="C"] button[class*="newSession"] {
 .sl-global-resize { flex: none; width: 5px; cursor: col-resize; background: transparent; }
 .sl-global-resize:hover { background: color-mix(in srgb, var(--sl-tone-blue, #3b8ef0) 35%, transparent); }
 /* ============================================================================
- * v1.2 alignment with the original reader (KernelSight)
+ * v1.2 alignment with the original reader
  * ----------------------------------------------------------------------------
  * The shell is a 40px title bar over a three-column body (symbols / editor /
  * global symbols) and the bottom context window. In C mode the host DSH window
@@ -3458,12 +3458,13 @@ html[data-windows-titlebar][data-sourcelook-mode="C"] #root .mP3x-q_frame::befor
   border-bottom: 1px solid rgba(0, 0, 0, .08);
 }
 
-/* DSH state: a status orb always sits next to the label in a fixed slot.
- * Idle is a quiet ring; working is the same ring spinning slowly. Only a
- * transform animates (compositor-friendly, no JS re-render). */
+/* DSH state: a four-pane icon next to the label. Idle uses the button's normal
+ * text color; while DSH is working the panes do a gentle TL→TR→BR→BL wave
+ * (opacity + slight scale + accent tint), no red flashing. Only transform,
+ * opacity and fill animate (no JS re-render). */
 .sl-layer .sl-top-action.dsh.busy {
-  background: rgba(0, 95, 184, .16);
-  box-shadow: inset 0 0 0 1px rgba(0, 95, 184, .30);
+  background: color-mix(in srgb, var(--sl-accent, #005fb8) 10%, transparent) !important;
+  box-shadow: none !important;
 }
 .sl-layer .sl-dsh-orb {
   display: inline-flex;
@@ -3472,34 +3473,40 @@ html[data-windows-titlebar][data-sourcelook-mode="C"] #root .mP3x-q_frame::befor
   width: 16px;
   height: 16px;
   flex: none;
+  color: var(--sl-text-2);
+  filter: none;
 }
 .sl-layer .sl-dsh-orb svg { display: block; width: 16px; height: 16px; }
-.sl-layer .sl-dsh-win { opacity: .9; }
-.sl-layer .sl-dsh-orb.live .sl-dsh-win {
-  /* 单格红色顺时针轮转：四格常态变暗，只有一格红色发亮。 */
-  animation: sl-dsh-win-cycle 1.2s linear infinite;
-  opacity: .3;
+.sl-layer .sl-dsh-win {
+  opacity: .86;
+  transform-box: fill-box;
+  transform-origin: center;
 }
-.sl-layer .sl-dsh-orb.live .sl-dsh-win:nth-child(2) { animation-delay: .3s; }
-.sl-layer .sl-dsh-orb.live .sl-dsh-win:nth-child(3) { animation-delay: .9s; }
-.sl-layer .sl-dsh-orb.live .sl-dsh-win:nth-child(4) { animation-delay: .6s; }
-@keyframes sl-dsh-win-cycle {
-  0%, 20% {
-    fill: var(--sl-tone-red, #e4675f);
-    opacity: 1;
-    filter: drop-shadow(0 0 3px rgba(228, 103, 95, .85));
-  }
-  21%, 100% {
+.sl-layer .sl-dsh-orb.live .sl-dsh-win {
+  animation: sl-dsh-win-wave 1.8s ease-in-out infinite;
+}
+.sl-layer .sl-dsh-orb.live .sl-dsh-win:nth-child(1) { animation-delay: 0s; }
+.sl-layer .sl-dsh-orb.live .sl-dsh-win:nth-child(2) { animation-delay: .18s; }
+.sl-layer .sl-dsh-orb.live .sl-dsh-win:nth-child(4) { animation-delay: .36s; }
+.sl-layer .sl-dsh-orb.live .sl-dsh-win:nth-child(3) { animation-delay: .54s; }
+@keyframes sl-dsh-win-wave {
+  0%, 60%, 100% {
+    opacity: .28;
+    transform: scale(.88);
     fill: currentColor;
-    opacity: .3;
-    filter: none;
+  }
+  22%, 38% {
+    opacity: 1;
+    transform: scale(1.08);
+    fill: var(--sl-accent, #005fb8);
   }
 }
 @media (prefers-reduced-motion: reduce) {
   .sl-layer .sl-dsh-orb.live .sl-dsh-win {
     animation: none;
-    opacity: .7;
-    fill: currentColor;
+    opacity: .8;
+    transform: none;
+    fill: var(--sl-accent, #005fb8);
   }
 }
 
@@ -5694,7 +5701,7 @@ body[data-ds-dark-theme] .sl-dsh-size:active { background: rgba(27, 27, 28, .92)
   background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, .06)) !important;
   color: var(--dsw-alias-label-primary, #111) !important;
 }
-/* 原版 KernelSight 的 app 图标：浅底圆角方块，20px 放进 28px 按钮里。 */
+/* 标题栏左侧的 app 图标：浅底圆角方块，20px 放进 28px 按钮里。 */
 .sl-pill-icon {
   width: 20px;
   height: 20px;
@@ -6985,3 +6992,195 @@ body[data-ds-dark-theme] .sl-layer .sl-git-note.new-file {
 .sl-scope-custom-row { min-height: 32px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .sl-scope-pending { margin-top: 4px; }
 .sl-scope-pending:empty { display: none; }
+
+/* ---------------------------------------------------- 标题栏普通配色（收尾覆盖） */
+/* 品牌用普通文本色（与「文件/编辑/视图」菜单同一个 --sl-text-2），不再红绿彩色字母。 */
+.sl-layer .sl-brand { color: var(--sl-text-2); }
+.sl-layer .sl-brand-name { color: inherit; }
+/* 项目名：索引已建 = 普通文本色（同菜单）；未建 = 橙色；构建中 = 橙黄。 */
+.sl-layer .sl-top-path.idx-ready { color: var(--sl-text-2); }
+.sl-layer .sl-top-path.idx-none { color: var(--sl-idx-none); }
+.sl-layer .sl-top-path.idx-building { color: var(--sl-idx-building); }
+.sl-layer .sl-top-path.idx-ready:hover { color: var(--sl-text); }
+.sl-layer .sl-top-path.idx-none:hover { color: var(--sl-idx-none); }
+.sl-layer .sl-top-path.idx-building:hover { color: var(--sl-idx-building); }
+/* DSH 按钮：DSH 文字常态用普通文本色，不再蓝底白字/渐变。 */
+.sl-layer .sl-top-action.dsh,
+.sl-layer .sl-top-action.dsh.active {
+  color: var(--sl-text-2) !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.sl-layer .sl-top-action.dsh:hover,
+.sl-layer .sl-top-action.dsh.active:hover {
+  color: var(--sl-text) !important;
+  background: var(--sl-hover) !important;
+}
+/* 打开 DSH 子窗口时保留一个中性浅底，不改变文字色系。 */
+.sl-layer .sl-top-action.dsh.active { background: var(--sl-hover) !important; }
+/* 工作态：只用很淡的强调色底，动画交给旁边四格图标。 */
+.sl-layer .sl-top-action.dsh.busy,
+.sl-layer .sl-top-action.dsh.busy:hover,
+.sl-layer .sl-top-action.dsh.active.busy {
+  background: color-mix(in srgb, var(--sl-accent, #005fb8) 10%, transparent) !important;
+}
+/* 四格小图标：平时普通颜色（跟按钮文字同系），不发光、不带蓝/白。 */
+.sl-layer .sl-top-action.dsh .sl-dsh-orb {
+  color: var(--sl-text-2);
+  filter: none;
+}
+.sl-layer .sl-top-action.dsh:hover .sl-dsh-orb { color: var(--sl-text); }
+.sl-layer .sl-top-action.dsh .sl-dsh-win { fill: currentColor; }
+
+/* ------------------------------------------- 项目与索引弹层 + 删除索引确认框 */
+.sl-layer .sl-path-pop {
+  width: 480px;
+  max-width: calc(100vw - 24px);
+  padding: 10px 12px 12px;
+  border-radius: 10px;
+}
+.sl-layer .sl-path-pop-head { margin-bottom: 8px; font-size: 12px; }
+.sl-path-info { display: flex; flex-direction: column; gap: 8px; }
+.sl-path-item {
+  padding: 7px 9px 8px;
+  border: 1px solid var(--sl-border, #d0d0d0);
+  border-radius: 8px;
+  background: var(--sl-surface, #fff);
+}
+.sl-path-item-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.sl-path-label { font-size: 11px; font-weight: 600; color: var(--sl-text-3, #767676); letter-spacing: .02em; }
+.sl-path-item-head .sl-path-copy { margin-left: auto; }
+.sl-layer .sl-path-copy { padding: 2px 6px; font-size: 11px; border-radius: 4px; }
+.sl-layer .sl-path-value {
+  font-family: var(--sl-mono, Consolas, monospace);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--sl-text, #1f1f1f);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.sl-path-value.idx-none { color: var(--sl-idx-none); }
+.sl-path-value.idx-building { color: var(--sl-idx-building); }
+.sl-path-badge {
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.sl-path-badge.idx-ready {
+  color: var(--sl-tone-green, #16a86a);
+  background: color-mix(in srgb, var(--sl-tone-green, #16a86a) 12%, transparent);
+  border-color: color-mix(in srgb, var(--sl-tone-green, #16a86a) 30%, transparent);
+}
+.sl-path-badge.idx-none {
+  color: var(--sl-idx-none);
+  background: color-mix(in srgb, var(--sl-idx-none) 12%, transparent);
+  border-color: color-mix(in srgb, var(--sl-idx-none) 30%, transparent);
+}
+.sl-path-badge.idx-building {
+  color: var(--sl-idx-building);
+  background: color-mix(in srgb, var(--sl-idx-building) 12%, transparent);
+  border-color: color-mix(in srgb, var(--sl-idx-building) 30%, transparent);
+}
+/* 索引文件标题行内的小按钮：和标签/徽标同排，22px 高、小圆角、紧凑。 */
+.sl-path-item-head .sl-path-copy {
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  font-size: 11px;
+  border-radius: 5px;
+}
+.sl-path-item-head .sl-path-act {
+  flex: 0 0 auto;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 7px;
+  border: 1px solid var(--sl-border, #d0d0d0);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sl-text-2, #4a4a4a);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sl-path-item-head .sl-path-act:hover:not(:disabled) {
+  background: var(--sl-hover, #e7e7e7);
+  color: var(--sl-text, #1f1f1f);
+}
+.sl-path-item-head .sl-path-act:disabled { opacity: .42; cursor: default; }
+.sl-path-item-head .sl-path-act.sl-path-del {
+  color: var(--sl-tone-red, #d64545);
+  border-color: color-mix(in srgb, var(--sl-tone-red, #e4675f) 45%, transparent);
+}
+.sl-path-item-head .sl-path-act.sl-path-del:hover:not(:disabled) {
+  color: #fff;
+  background: var(--sl-tone-red, #e4675f);
+  border-color: var(--sl-tone-red, #e4675f);
+}
+.sl-path-item-head .sl-path-act.sl-path-refresh.idx-ready {
+  color: var(--sl-accent, #005fb8);
+  border-color: color-mix(in srgb, var(--sl-accent, #005fb8) 45%, transparent);
+}
+.sl-path-item-head .sl-path-act.sl-path-refresh.idx-ready:hover:not(:disabled) {
+  color: var(--sl-accent, #005fb8);
+  background: color-mix(in srgb, var(--sl-accent, #005fb8) 12%, transparent);
+}
+.sl-path-item-head .sl-path-act.sl-path-refresh.idx-none {
+  color: var(--sl-idx-none);
+  border-color: color-mix(in srgb, var(--sl-idx-none) 45%, transparent);
+}
+.sl-path-item-head .sl-path-act.sl-path-refresh.idx-none:hover:not(:disabled) {
+  color: var(--sl-idx-none);
+  background: color-mix(in srgb, var(--sl-idx-none) 12%, transparent);
+}
+.sl-path-item-head .sl-path-act.sl-path-refresh.idx-building {
+  color: var(--sl-idx-building);
+  border-color: color-mix(in srgb, var(--sl-idx-building) 45%, transparent);
+}
+.sl-path-item-head .sl-path-act.sl-path-refresh.idx-building:hover:not(:disabled) {
+  color: var(--sl-idx-building);
+  background: color-mix(in srgb, var(--sl-idx-building) 12%, transparent);
+}
+.sl-about.sl-confirm { width: min(440px, calc(100vw - 40px)); }
+.sl-confirm-paths { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 10px; }
+.sl-confirm-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, .06));
+}
+.sl-confirm-value {
+  font-family: var(--sl-mono, Consolas, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.sl-confirm-error {
+  margin: 0 0 10px;
+  color: var(--sl-tone-red, #d64545);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.sl-btn.sl-btn-danger {
+  color: #fff;
+  background: var(--sl-tone-red, #e4675f);
+  border-color: var(--sl-tone-red, #e4675f);
+}
+.sl-btn.sl-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sl-tone-red, #e4675f) 84%, #000);
+  border-color: color-mix(in srgb, var(--sl-tone-red, #e4675f) 84%, #000);
+}

@@ -18,7 +18,7 @@
  * 数字标签（`1:`）也不算。
  */
 
-const LABEL_RE = /^([A-Za-z_][\w.$]*):/;
+const LABEL_RE = /^\s*([A-Za-z_][\w.$]*):/;
 /* 内核的入口宏一直在增加：ENTRY / SYM_CODE_START / SYM_CODE_START_NOALIGN /
    SYM_INNER_LABEL / SYM_TYPED_FUNC_START…。这里认「ENTRY / GLOBAL / SYM_*」里
    第一个参数是名字的写法，但**排除 `_END`**（配对宏只是收尾，不产生新名字）。 */
@@ -29,6 +29,7 @@ const GLOBL_RE = /^\s*\.(?:globl|global)\s+([A-Za-z_]\w*)/;
 function extract(text) {
   const out = [];
   const seen = new Set();
+  const pendingGlobals = new Map();
   const lines = String(text || '').split(/\r?\n/);
 
   const add = (name, line, kind) => {
@@ -49,9 +50,13 @@ function extract(text) {
     const macro = DECL_MACRO_RE.exec(line);
     if (macro && !/_END$/.test(macro[1])) { add(macro[2], ln, 'function'); continue; }
 
+    /* `.globl foo` 只是声明：真正的标签可能在后面；没有标签时才按声明行记。 */
     const glob = GLOBL_RE.exec(line);
-    if (glob) add(glob[1], ln, 'function');
+    if (glob && !seen.has(glob[1])) {
+      if (!pendingGlobals.has(glob[1])) pendingGlobals.set(glob[1], ln);
+    }
   }
+  for (const [name, line] of pendingGlobals) add(name, line, 'function');
   return out;
 }
 

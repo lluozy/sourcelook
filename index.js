@@ -414,21 +414,7 @@ export function apply(ctx, config = {}) {
       const root = resolveRoot(sessionId);
       sendJson(res, 200, { ok: true, root });
       return;
-    }    if (req.method === 'GET' && subpath === '/styles.css') {
-      try {
-        const css = await fs.readFile(path.join(PLUGIN_DIR, 'src/client/styles.css'), 'utf8');
-        res.writeHead(200, {
-          'content-type': 'text/css; charset=utf-8',
-          'cache-control': 'no-store, max-age=0',
-        });
-        res.end(css);
-      } catch (error) {
-        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end(`styles.css: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      return;
     }
-
     if (req.method === 'GET' && subpath === '/diag/state') {
       sendJson(res, 200, {
         ...DIAG,
@@ -540,7 +526,7 @@ export function apply(ctx, config = {}) {
       DIAG.indexBuild += 1;
       await ensureProject(root);
       const state = svc.indexState();
-      if (state.building === true) {
+      if (state.building === true || state.deleting === true) {
         sendJson(res, 200, { started: false, state });
         return;
       }
@@ -584,6 +570,17 @@ export function apply(ctx, config = {}) {
     if (req.method === 'POST' && subpath === '/index/cancel') {
       await ensureProject(root);
       sendJson(res, 200, svc.cancelBuild());
+      return;
+    }
+    /* 删除当前项目的索引文件（范围配置保留；确认框由前端负责）。 */
+    if (req.method === 'POST' && subpath === '/index/delete') {
+      await ensureProject(root);
+      const result = await svc.deleteIndex();
+      if (result.ok !== true) {
+        const status = result.reason === 'building' ? 409 : (result.reason === 'unsafePath' ? 403 : 400);
+        throw httpError(status, result.reason || 'delete_failed', result.error || '删除索引失败。');
+      }
+      sendJson(res, 200, result);
       return;
     }
     /* 索引范围向导：已存范围 + 项目识别 + 快捷排除按钮。 */
@@ -961,6 +958,10 @@ export function apply(ctx, config = {}) {
       }
       const gitLine = Number(url.searchParams.get('line') || 0) || 0;
       const gitSha = url.searchParams.get('sha') ?? '';
+      /* revision 只接受完整的十六进制提交 ID，拒绝把 --output 等选项注入 git。 */
+      if (gitSha !== '' && !/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(gitSha)) {
+        throw httpError(400, 'invalid_sha', 'Invalid commit id.');
+      }
       if (url.searchParams.get('refresh') === '1') gitSvc.resetCaches();
       if (subpath === '/git/line') {
         sendJson(res, 200, await gitSvc.lineInfo(gitRoot, gitRel, gitLine));

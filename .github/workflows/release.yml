@@ -28,8 +28,17 @@ jobs:
       - name: Build client bundle
         run: node scripts/build.mjs
 
+      - name: Verify committed bundle matches sources
+        run: git diff --exit-code -- client.js
+
       - name: Syntax check
-        run: node --check client.js
+        run: |
+          node --check client.js
+          node --check index.js
+          node --check scripts/build.mjs
+          node --check scripts/smoke-host.mjs
+          node --check scripts/smoke-index.cjs
+          for f in host/*.js; do node --check "$f"; done
 
       - name: Smoke tests
         run: |
@@ -42,6 +51,16 @@ jobs:
           REF="${{ inputs.tag }}"
           if [ -z "$REF" ]; then REF="dev"; fi
           VER="${REF#v}"
+          PKG_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
+          CLIENT_VERSION=$(sed -n "s/.*const PLUGIN_VERSION = '\([^']*\)';.*/\1/p" client.js | head -n 1)
+          if [ "$CLIENT_VERSION" != "$PKG_VERSION" ]; then
+            echo "client.js PLUGIN_VERSION ($CLIENT_VERSION) != package.json version ($PKG_VERSION)" >&2
+            exit 1
+          fi
+          if [ -n "${{ inputs.tag }}" ] && [ "$VER" != "$PKG_VERSION" ]; then
+            echo "tag $REF does not match package.json version $PKG_VERSION" >&2
+            exit 1
+          fi
           PKG="SourceLook-$VER"
           mkdir -p "dist/$PKG"
           cp index.js client.js icon.svg cordis.patch.yml package.json LICENSE NOTICE README.md "dist/$PKG/"

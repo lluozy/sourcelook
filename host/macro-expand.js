@@ -26,14 +26,31 @@
 
 const IDENT = /^[A-Za-z_]\w*$/;
 
-/** 按顶层逗号切（括号/方括号/花括号内的逗号不算），与 ts-indexer 的 splitTop 同义。 */
+/** 按顶层逗号切（括号/方括号/花括号、字符串/字符字面量、注释里的逗号不算）。 */
 function splitTop(text) {
   const s = String(text || '');
   const out = [];
   let depth = 0;
   let start = 0;
+  let quote = '';
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
+    if (quote !== '') {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
+    }
     if (ch === '(' || ch === '[' || ch === '{') depth++;
     else if (ch === ')' || ch === ']' || ch === '}') depth--;
     else if (ch === ',' && depth === 0) {
@@ -42,13 +59,54 @@ function splitTop(text) {
     }
   }
   out.push(s.slice(start));
-  return out.map((t) => t.trim()).filter((t) => t.length > 0);
+  /* 空实参是合法的（`FOO(a,,b)`）：只有整个文本为空才是零个实参。 */
+  if (out.length === 1 && out[0].trim() === '') return [];
+  return out.map((t) => t.trim());
 }
 
-/** 把宏体按 token 切开，`##` / `#` 各算一个 token（其余按标识符/其它分块）。 */
+/* 把字符串/字符字面量与注释抹成等长空白（保留换行与位置）：
+   判声明/找调用时不会把 `"int fake;"`、注释里的内容当真。 */
+function maskLexical(text) {
+  const s = String(text || '');
+  const chars = s.split('');
+  let mode = 0; // 0 code, 1 line comment, 2 block comment, 3 double string, 4 char
+  for (let i = 0; i < s.length;) {
+    const c = s[i];
+    const n = s[i + 1];
+    if (mode === 0) {
+      if (c === '/' && n === '/') { chars[i] = ' '; chars[i + 1] = ' '; mode = 1; i += 2; continue; }
+      if (c === '/' && n === '*') { chars[i] = ' '; chars[i + 1] = ' '; mode = 2; i += 2; continue; }
+      if (c === '"') { chars[i] = ' '; mode = 3; i += 1; continue; }
+      if (c === "'") { chars[i] = ' '; mode = 4; i += 1; continue; }
+      i += 1;
+      continue;
+    }
+    if (mode === 1) {
+      if (c === '\n') { mode = 0; i += 1; continue; }
+      chars[i] = ' ';
+      i += 1;
+      continue;
+    }
+    if (mode === 2) {
+      if (c === '*' && n === '/') { chars[i] = ' '; chars[i + 1] = ' '; mode = 0; i += 2; continue; }
+      if (c !== '\n') chars[i] = ' ';
+      i += 1;
+      continue;
+    }
+    const quote = mode === 3 ? '"' : "'";
+    if (c === '\\' && i + 1 < s.length) { chars[i] = ' '; chars[i + 1] = ' '; i += 2; continue; }
+    if (c === quote) { chars[i] = ' '; mode = 0; i += 1; continue; }
+    if (c !== '\n') chars[i] = ' ';
+    i += 1;
+  }
+  return chars.join('');
+}
+
+/** 把宏体按 token 切开，`##` / `#` 各算一个 token；字符串与注释整体保留成
+ *  一个不透明 token（里面的 ## / # / __VA_ARGS__ / 形参名都不参与替换）。 */
 function tokenize(body) {
   const out = [];
-  const re = /\s*(##|#|[A-Za-z_]\w*|\S)/g;
+  const re = /\s*(##|#|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*|[A-Za-z_]\w*|\S)/g;
   let m;
   while ((m = re.exec(String(body || ''))) !== null) {
     if (!m[1]) continue;
@@ -113,7 +171,9 @@ function substituteOnce(body, params, args) {
 function expandCalls(text, table, hide, opt, depth) {
   if (depth > opt.maxDepth || String(text).length > opt.maxBytes) return [String(text)];
 
-  const src = String(text);
+  const raw = String(text);
+  /* 扫描/配对用屏蔽后的文本：字符串与注释里的 `FOO(...)` 不算调用，括号也不配对。 */
+  const src = maskLexical(raw);
   /* 找第一个可展开的调用：`NAME(...)`，NAME 在表里且不在 hide 中。 */
   const re = /\b([A-Za-z_]\w*)\s*\(/g;
   let m;
@@ -131,18 +191,20 @@ function expandCalls(text, table, hide, opt, depth) {
         if (depthP === 0) { close = i; break; }
       }
     }
-    if (close < 0) return [src];
-    const rawArgs = splitTop(src.slice(open + 1, close));
-    const prefix = src.slice(0, m.index);
-    const suffix = src.slice(close + 1);
+    if (close < 0) return [raw];
+    const rawArgs = splitTop(raw.slice(open + 1, close));
+    const prefix = raw.slice(0, m.index);
+    const suffix = raw.slice(close + 1);
 
     const results = [];
     for (const def of table.get(name)) {
       const params = def.params || [];
+      /* C 语义：单形参宏 `F()` 是一次空实参；零参宏才是零个实参。 */
+      const args = params.length === 1 && rawArgs.length === 0 ? [''] : rawArgs;
       /* 参数个数对不上就跳过这一份定义（`ATOMIC_OPS` 在 alpha 有两份：一份 1 参、
          一份 2 参，正好靠这个区分）。 */
-      if (params.length !== rawArgs.length) continue;
-      const one = substituteOnce(def.body, params, rawArgs);
+      if (params.length !== args.length) continue;
+      const one = substituteOnce(def.body, params, args);
       /* 字符串化不致命：`#asm_op` 只是变成字符串字面量，body 里别的声明照样有效
          （`ATOMIC_OP(op, asm_op)` 的 body 里就有 `#asm_op`）。只有 `__VA_ARGS__`
          是真的没法推 —— 参数个数未知。 */
@@ -158,10 +220,10 @@ function expandCalls(text, table, hide, opt, depth) {
         if (results.length >= 8) break;
       }
     }
-    if (!results.length) return [src];        /* 展开不了就原样返回 */
+    if (!results.length) return [raw];        /* 展开不了就原样返回 */
     return results;
   }
-  return [src];
+  return [raw];
 }
 
 /**
@@ -176,7 +238,7 @@ function declaredNamesIn(text, table, outKinds, outTypes) {
   const specs = new Set((table && table.typeSpecs) || []);
   const suffix = (table && table.typeSuffix) || '_t';
   const out = new Set();
-  const src = String(text || '');
+  const src = maskLexical(String(text || ''));
   /* kind：名字后面紧跟 `(` 的是函数，其余按变量。宏展开时我们没有语法树，
      这条文本判据够用（`atomic_##op(...)` 就是函数）。 */
   const add = (name, at, type) => {
@@ -244,19 +306,21 @@ function expandSiteToNames(defs, args, table, langTable, opts) {
   const kinds = {};
   const types = {};
   let variants = 0;
-  const argList = (args || []).map((a) => String(a).trim()).filter((a) => a.length > 0);
+  const argList = (args || []).map((a) => String(a).trim());
 
   for (const def of defs) {
     const params = def.params || [];
-    if (params.length !== argList.length) continue;   /* 参数个数不符：这份不适用 */
+    /* 单形参宏 `ONE()` 按一个空实参处理；零参宏才是零个实参。 */
+    const actualArgs = params.length === 1 && argList.length === 0 ? [''] : argList;
+    if (params.length !== actualArgs.length) continue;   /* 参数个数不符：这份不适用 */
     variants++;
-    const one = substituteOnce(def.body, params, argList);
+    const one = substituteOnce(def.body, params, actualArgs);
     if (one.hasVa) { reasons.push('__VA_ARGS__'); continue; }
     /* `alias(...)` 别名声明只服务构建系统（`modpost` 扫 ELF 符号表），源码里
        永远没人引用它 —— 造出来是死符号（2026-10-23 实测：
        `__mod_pnp__el3_pnp_ids_device_table` 定义 1 条、引用 0 条，
        而 `atomic_add` 是 19 定义 / 237 引用）。 */
-    if (/\balias\s*\(/.test(one.text)) { reasons.push('alias 别名（源码无人引用）'); continue; }
+    if (/\balias\s*\(/.test(maskLexical(one.text))) { reasons.push('alias 别名（源码无人引用）'); continue; }
     if (one.hasStringify) reasons.push('含字符串化');
     const hide = new Set();
     for (const text of expandCalls(one.text, table, hide, o, 0)) {
@@ -298,7 +362,8 @@ function extractDefines(text) {
   const lines = String(text || '').split(/\r?\n/);
   const out = [];
   for (let i = 0; i < lines.length; i++) {
-    const m = /^\s*#\s*define\s+([A-Za-z_]\w*)\s*(\(([^)]*)\))?\s*(.*)$/.exec(lines[i]);
+    /* 函数宏的 `(` 必须紧跟宏名（不能有空白）：`#define OBJ (x)` 是对象宏，不是带参宏。 */
+    const m = /^\s*#\s*define\s+([A-Za-z_]\w*)(\(([^)]*)\))?\s*(.*)$/.exec(lines[i]);
     if (!m) continue;
     let body = m[4] || '';
     let j = i;
@@ -307,7 +372,9 @@ function extractDefines(text) {
     }
     out.push({
       name: m[1],
-      params: m[2] === undefined ? [] : String(m[3] || '').split(',').map((s) => s.trim()).filter(Boolean),
+      params: m[2] === undefined || String(m[3] || '').trim() === ''
+        ? []
+        : String(m[3]).split(',').map((s) => s.trim()),
       body: body.replace(/\s+/g, ' ').trim(),
       line: i + 1
     });

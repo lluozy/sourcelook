@@ -231,6 +231,9 @@
         : (state?.fileDiffs?.[file.path]?.hunks || []));
       const fileLoading = (file) => state?.fileDiffs?.[file.path]?.loading === true;
       const fileFailed = (file) => state?.fileDiffs?.[file.path]?.error != null;
+      const rawTruncatedOf = (file) => file.rawTruncated === true || state?.fileDiffs?.[file.path]?.rawTruncated === true;
+      const hunksTruncatedOf = (file) => file.hunksTruncated === true || file.truncated === true
+        || state?.fileDiffs?.[file.path]?.hunksTruncated === true || state?.fileDiffs?.[file.path]?.truncated === true;
 
       const fileHead = (file, onClick) => {
         const hunks = hunksOf(file);
@@ -254,16 +257,25 @@
         if (fileLoading(file)) return h('div', { className: 'sl-git-state' }, '正在加载这个文件的 diff…');
         if (fileFailed(file)) return h('div', { className: 'sl-git-state' }, '取 diff 失败，点文件头重试。');
         const rawDiff = state?.fileDiffs?.[file.path]?.raw;
+        const rawNote = rawTruncatedOf(file)
+          ? h('div', { className: 'sl-git-state' }, 'diff 太长，已截断显示。')
+          : null;
+        const hunksNote = hunksTruncatedOf(file)
+          ? h('div', { className: 'sl-git-state' }, 'diff 太长，已截断显示。')
+          : null;
         if (typeof rawDiff === 'string' && rawDiff.trim() !== '') {
-          return h('pre', { className: 'sl-git-raw' },
-            rawDiff.split('\n').map((line, index) => {
-              let tone = 'ctx';
-              if (/^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename)/u.test(line)) tone = 'meta';
-              else if (line.startsWith('@@')) tone = 'hunk';
-              else if (line.startsWith('+')) tone = 'add';
-              else if (line.startsWith('-')) tone = 'del';
-              return h('div', { key: `raw-${index}`, className: `sl-git-raw-line ${tone}` }, line === '' ? ' ' : line);
-            }),
+          return h(Fragment, null,
+            h('pre', { className: 'sl-git-raw' },
+              rawDiff.split('\n').map((line, index) => {
+                let tone = 'ctx';
+                if (/^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename)/u.test(line)) tone = 'meta';
+                else if (line.startsWith('@@')) tone = 'hunk';
+                else if (line.startsWith('+')) tone = 'add';
+                else if (line.startsWith('-')) tone = 'del';
+                return h('div', { key: `raw-${index}`, className: `sl-git-raw-line ${tone}` }, line === '' ? ' ' : line);
+              }),
+            ),
+            rawNote,
           );
         }
         const hunks = hunksOf(file);
@@ -271,23 +283,26 @@
           return h('div', { className: 'sl-git-state' },
             '这个文件尚未加载，点击文件头加载 diff。');
         }
-        return h('div', { className: 'sl-git-diff unified' },
-          hunks.map((hunk, hi) => h(Fragment, { key: `h${hi}` },
-            h('div', { className: 'sl-git-hunk' }, `@@ -${hunk.oldStart} +${hunk.newStart} @@`),
-            hunk.rows.map((row, ri) => {
-              const isTarget = file.path === targetFile && row.newNo > 0
-                && row.newNo === blame?.origLine;
-              return h('div', {
-                key: `r${hi}:${ri}`,
-                className: `sl-git-row ${row.type}${isTarget ? ' target' : ''}`,
-              },
-              h('span', { className: 'sl-git-no' }, row.oldNo > 0 ? String(row.oldNo) : ''),
-              h('span', { className: 'sl-git-no' }, row.newNo > 0 ? String(row.newNo) : ''),
-              h('span', { className: 'sl-git-sign' }, row.type === 'add' ? '+' : row.type === 'del' ? '-' : ''),
-              h('span', { className: 'sl-git-code' }, row.type === 'del' ? row.old : row.new),
-              );
-            }),
-          )),
+        return h(Fragment, null,
+          h('div', { className: 'sl-git-diff unified' },
+            hunks.map((hunk, hi) => h(Fragment, { key: `h${hi}` },
+              h('div', { className: 'sl-git-hunk' }, `@@ -${hunk.oldStart} +${hunk.newStart} @@`),
+              hunk.rows.map((row, ri) => {
+                const isTarget = file.path === targetFile && row.newNo > 0
+                  && row.newNo === blame?.origLine;
+                return h('div', {
+                  key: `r${hi}:${ri}`,
+                  className: `sl-git-row ${row.type}${isTarget ? ' target' : ''}`,
+                },
+                h('span', { className: 'sl-git-no' }, row.oldNo > 0 ? String(row.oldNo) : ''),
+                h('span', { className: 'sl-git-no' }, row.newNo > 0 ? String(row.newNo) : ''),
+                h('span', { className: 'sl-git-sign' }, row.type === 'add' ? '+' : row.type === 'del' ? '-' : ''),
+                h('span', { className: 'sl-git-code' }, row.type === 'del' ? row.old : row.new),
+                );
+              }),
+            )),
+          ),
+          hunksNote,
         );
       };
 
@@ -297,25 +312,28 @@
         if (fileFailed(file)) return h('div', { className: 'sl-git-state' }, '取 diff 失败。');
         const hunks = hunksOf(file);
         if (hunks.length === 0) return h('div', { className: 'sl-git-state' }, '这个文件没有文本改动。');
-        return h('div', { className: 'sl-git-diff split' },
-          hunks.map((hunk, hi) => h(Fragment, { key: `ch${hi}` },
-            h('div', { className: 'sl-git-hunk' }, `@@ -${hunk.oldStart} +${hunk.newStart} @@`),
-            hunk.rows.map((row, ri) => {
-              const isTarget = file.path === targetFile && row.newNo > 0
-                && row.newNo === blame?.origLine;
-              return h('div', {
-                key: `cr${hi}:${ri}`,
-                className: `sl-git-row ${row.type}${isTarget ? ' target' : ''}`,
-              },
-              h('span', { className: 'sl-git-no' }, row.oldNo > 0 ? String(row.oldNo) : ''),
-              h('span', { className: 'sl-git-sign' }, row.type === 'del' ? '-' : ''),
-              h('span', { className: 'sl-git-code old' }, row.old || ' '),
-              h('span', { className: 'sl-git-no' }, row.newNo > 0 ? String(row.newNo) : ''),
-              h('span', { className: 'sl-git-sign' }, row.type === 'add' ? '+' : ''),
-              h('span', { className: 'sl-git-code new' }, row.new || ' '),
-              );
-            }),
-          )),
+        return h(Fragment, null,
+          h('div', { className: 'sl-git-diff split' },
+            hunks.map((hunk, hi) => h(Fragment, { key: `ch${hi}` },
+              h('div', { className: 'sl-git-hunk' }, `@@ -${hunk.oldStart} +${hunk.newStart} @@`),
+              hunk.rows.map((row, ri) => {
+                const isTarget = file.path === targetFile && row.newNo > 0
+                  && row.newNo === blame?.origLine;
+                return h('div', {
+                  key: `cr${hi}:${ri}`,
+                  className: `sl-git-row ${row.type}${isTarget ? ' target' : ''}`,
+                },
+                h('span', { className: 'sl-git-no' }, row.oldNo > 0 ? String(row.oldNo) : ''),
+                h('span', { className: 'sl-git-sign' }, row.type === 'del' ? '-' : ''),
+                h('span', { className: 'sl-git-code old' }, row.old || ' '),
+                h('span', { className: 'sl-git-no' }, row.newNo > 0 ? String(row.newNo) : ''),
+                h('span', { className: 'sl-git-sign' }, row.type === 'add' ? '+' : ''),
+                h('span', { className: 'sl-git-code new' }, row.new || ' '),
+                );
+              }),
+            )),
+          ),
+          hunksTruncatedOf(file) ? h('div', { className: 'sl-git-state' }, 'diff 太长，已截断显示。') : null,
         );
       };
 

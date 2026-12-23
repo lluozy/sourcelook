@@ -1,4 +1,4 @@
-    /* Compact menubar used by the KernelSight-style topbar. A menu owns only
+    /* Compact menubar used by the SourceLook topbar. A menu owns only
      * its open state; every item is a plain callback so the app remains the
      * single place that knows how to save, find, toggle panes, etc. */
     function SlMenu({ label, items, title, className }) {

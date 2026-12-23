@@ -1,6 +1,7 @@
 /* Development index smoke test: node scripts/smoke-index.cjs */
 const path = require('path');
 const fs = require('fs');
+const { spawnSync } = require('child_process');
 
 const plugin = path.join(__dirname, '..');
 const svc = require(path.join(plugin, 'host', 'fs-service.js'));
@@ -14,9 +15,28 @@ function assert(condition, message) {
 }
 
 (async () => {
+  /* 冷启动子进程：全新 Node 进程，只从磁盘加载索引并查询（不经过内存里的构建结果）。 */
+  if (process.env.SOURCELOOK_SMOKE_COLD === '1') {
+    svc.setCacheDir(cache);
+    await svc.setProjectRoot(fixture);
+    await svc.loadIndexFromDisk();
+    assert(svc.indexState().built === true, 'cold process loads the persisted index');
+    const outline = await svc.outline('main.c');
+    assert((outline.symbols || []).some((symbol) => symbol.name === 'main'), 'cold outline contains main');
+    const definition = await svc.findDefinition('kv_put', 'main.c');
+    assert((definition.definitions || []).length === 2, 'cold finds both kv_put definitions');
+    const search = await svc.searchSymbols('kv_put', 10);
+    assert((search.symbols || []).length === 2, 'cold symbol search returns both kv_put entries');
+    return;
+  }
   fs.rmSync(cache, { recursive: true, force: true });
   fs.mkdirSync(cache, { recursive: true });
   svc.setCacheDir(cache);
+  /* 本地索引实际落在项目的 .sourcelook/ 下；先删旧产物，避免本次 build 失败时
+     冷加载测试仍读到上一次的缓存。 */
+  for (const name of ['index.json', 'index.crdb']) {
+    fs.rmSync(path.join(fixture, '.sourcelook', name), { force: true });
+  }
   await svc.setProjectRoot(fixture);
   await svc.buildIndexNow(() => {});
   const state = svc.indexState();
@@ -37,6 +57,17 @@ function assert(condition, message) {
 
   await svc.loadIndexFromDisk();
   assert(svc.indexState().built === true, 'reloads the persisted index');
+
+  const cold = spawnSync(process.execPath, [__filename], {
+    env: { ...process.env, SOURCELOOK_SMOKE_COLD: '1' },
+    encoding: 'utf8',
+  });
+  if (cold.status !== 0) {
+    if (cold.stdout) console.error(cold.stdout);
+    if (cold.stderr) console.error(cold.stderr);
+    throw new Error('cold-process index load failed');
+  }
+  process.stdout.write(cold.stdout || '');
 })().catch((error) => {
   console.error('FAILED', error);
   process.exit(1);

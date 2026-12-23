@@ -1,4 +1,4 @@
-    function SymbolSearch({ open, query, results, loading, error, needsIndex, onQuery, onSelect, onClose, t }) {
+    function SymbolSearch({ open, query, results, resultQuery, loading, error, needsIndex, onQuery, onSelect, onClose, t }) {
       const inputRef = useRef(null);
 
       useEffect(() => {
@@ -47,7 +47,9 @@
             onChange: (event) => onQuery(event.target.value),
             onKeyDown: (event) => {
               if (event.key !== 'Enter') return;
-              if (results.length === 0) return;
+              /* 加载中 / 结果还属于上一个查询词时不打开，避免回车跳到旧结果。 */
+              if (loading || results.length === 0) return;
+              if (resultQuery !== undefined && resultQuery !== trimmed) return;
               event.preventDefault();
               onSelect(results[0]);
             },

@@ -44,23 +44,8 @@ function fillPattern(p, args) {
  * @returns {Array<{pattern:string,start:number,end:number,after:string}>}
  */
 function gluedGroups(body, params) {
-  const out = [];
-  const src = String(body || '');
-  const re = /([A-Za-z0-9_]+)\s*##\s*([A-Za-z0-9_]+)/g;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const L = m[1];
-    const R = m[2];
-    const li = params.indexOf(L);
-    const ri = params.indexOf(R);
-    let pattern = '';
-    if (li >= 0 && ri < 0) pattern = '$' + li + R;
-    else if (li < 0 && ri >= 0) pattern = L + '$' + ri;
-    if (!pattern) continue;
-    const end = m.index + m[0].length;
-    out.push({ pattern, start: m.index, end, after: src.slice(end).trimStart() });
-  }
-  return out;
+  /* 与 enhance.derivePatterns / 审核 / 保存共用 enhance.gluedGroups 一份算法。 */
+  return enhance.gluedGroups(body, params);
 }
 
 /** 这个位置前面那段（去掉存储类后）是不是一个类型；读不出返回 ''。 */
@@ -120,13 +105,26 @@ function paramDeclOf(body, params, table) {
   let stars = '';
   while (i < words.length && /^\*+$/.test(words[i])) { stars += words[i]; i++; }
   if (i >= words.length) return null;
-  /* `*p` / `**p` 写成同一个词时（`struct sock *p`）也要拆出星号。 */
-  let nm = words[i];
-  const glued = /^(\*+)([A-Za-z_]\w*)$/.exec(nm);
-  if (glued) { stars += glued[1]; nm = glued[2]; } else { nm = nm.replace(/[^\w]/g, ''); }
+  /* 词法 token 与字符偏移：声明符可能是 `*p` / `f(void)` / `name;` 这种粘连写法，
+     必须按该 token 自己的位置取名字和后续字符，不能全文正则找第一个同名
+     （类型与参数名同名时 `struct foo foo (void)` 会认错）。 */
+  const bodyText = String(body || '');
+  const rawTokens = [];
+  const tokRe = /\S+/g;
+  let tm;
+  while ((tm = tokRe.exec(bodyText)) !== null) rawTokens.push({ text: tm[0], at: tm.index });
+  const tok = rawTokens[i] || null;
+  if (!tok) return null;
+  let token = tok.text;
+  let nameAt = tok.at;
+  const lead = /^(\*+)/.exec(token);
+  if (lead) { stars += lead[1]; token = token.slice(lead[1].length); nameAt += lead[1].length; }
+  const nameMatch = /^([A-Za-z_]\w*)/.exec(token);
+  if (!nameMatch) return null;
+  const nm = nameMatch[1];
   const arg = params.indexOf(nm);
   if (arg < 0) return null;
-  const after = String(body || '').slice(String(body || '').indexOf(nm) + nm.length).trimStart();
+  const after = bodyText.slice(nameAt + nm.length).trimStart();
   const kind = after.charAt(0) === '(' ? 'function' : 'variable';
   return { arg, kind, type: (stars ? type + ' ' + stars : type).trim() };
 }
