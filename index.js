@@ -11,6 +11,7 @@ import { promises as fs, mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { createFileService, MAX_OPEN_BYTES } from './host/files.mjs';
@@ -21,6 +22,8 @@ const svc = require('./host/fs-service.js');
 const gitSvc = require('./host/git-service.js');
 const ai = require('./host/ai-service.js');
 const scopePresets = require('./host/scope-presets.js');
+const remoteFs = require('./host/remote-fs.js');
+const credStore = require('./host/credential-store.js');
 
 let electronApi = null;
 const getElectron = () => {
@@ -165,10 +168,31 @@ export function apply(ctx, config = {}) {
     const saved = readSettingsSync().projectRoot;
     if (typeof saved === 'string' && saved !== '' && existsSync(saved)) projectOverride = path.resolve(saved);
   }
+
+  /* 两步远程目录选择之间的挂起连接：只列目录、不切项目，带 TTL 自动回收。 */
+  const REMOTE_BROWSE_TTL = 5 * 60 * 1000;
+  const remoteBrowse = new Map();
+  const closeBrowseSession = (id) => {
+    const entry = remoteBrowse.get(id);
+    if (!entry) return;
+    remoteBrowse.delete(id);
+    try { entry.io.close(); } catch { /* already gone */ }
+  };
+  const sweepBrowseSessions = () => {
+    const now = Date.now();
+    for (const [id, entry] of remoteBrowse) {
+      if (now - entry.lastAt > REMOTE_BROWSE_TTL) closeBrowseSession(id);
+    }
+  };
+  const browseSweepTimer = setInterval(sweepBrowseSessions, 60 * 1000);
+  browseSweepTimer.unref?.();
+
   svc.setCacheDir(INDEX_CACHE);
   /* 插件 Host 拿不到 Electron；退出/窗口由 DSH 自己处理。这里只做插件生命周期
      的清理：取消正在跑的索引。worker 已 unref，不需要在 dispose 里 terminate。 */
   ctx.effect(() => () => {
+    clearInterval(browseSweepTimer);
+    for (const id of [...remoteBrowse.keys()]) closeBrowseSession(id);
     try { svc.cancelBuild(); } catch { /* already idle */ }
     /* 局部作用域 worker 已 unref（不会阻止退出），这里显式收掉线程与队列。 */
     try { svc.shutdownLocalScope(); } catch { /* already gone */ }
@@ -178,15 +202,19 @@ export function apply(ctx, config = {}) {
    * index for that root. */
   let currentRoot = '';
   let projectJob = null;
-  const ensureProject = async (root) => {
-    if (currentRoot === root) return;
+  const ensureProject = async (root, creds) => {
+    const want = remoteFs.isRemote(root) ? remoteFs.canonical(root) : path.resolve(root);
+    if (currentRoot === want) {
+      if (creds && creds.existingIo) { try { creds.existingIo.close(); } catch { /* already gone */ } }
+      return;
+    }
     if (projectJob !== null) {
       await projectJob.catch(() => {});
-      if (currentRoot === root) return;
+      if (currentRoot === want) return;
     }
     projectJob = (async () => {
-      await svc.setProjectRoot(root);
-      currentRoot = root;
+      const info = await svc.setProjectRoot(root, creds);
+      currentRoot = info.root;
       try {
         await svc.loadIndexFromDisk();
       } catch (error) {
@@ -222,6 +250,34 @@ export function apply(ctx, config = {}) {
     }
     if (base === '') base = ctx.get('workingDirectory')?.defaultDirectory || process.cwd();
     return path.resolve(base);
+  };
+
+  const remoteConnOf = (body) => ({
+    protocol: String(body?.protocol || 'SSH').toUpperCase() === 'SFTP' ? 'SFTP' : 'SSH',
+    host: String(body?.host || '').trim(),
+    port: Number(body?.port) || 22,
+    user: String(body?.user || '').trim() || 'root',
+    password: typeof body?.password === 'string' ? body.password : '',
+    privateKey: typeof body?.privateKey === 'string' ? body.privateKey : '',
+    passphrase: typeof body?.passphrase === 'string' ? body.passphrase : '',
+    session: typeof body?.session === 'string' ? body.session : '',
+  });
+  const remoteUriOf = (conn, dir) => {
+    const port = Number(conn.port) === 22 ? '' : ':' + Number(conn.port);
+    return 'ssh://' + encodeURIComponent(conn.user) + '@' + conn.host + port + encodeURI(dir);
+  };
+
+  /** 密码自动回填：显式输入优先（remember 时加密保存），否则取 DPAPI 已存密码。 */
+  const resolveRemotePassword = async (conn, body) => {
+    const explicit = typeof body?.password === 'string' ? body.password : '';
+    if (explicit !== '') {
+      if (body?.remember === true) {
+        await credStore.setPassword(conn.user, conn.host, conn.port, explicit);
+      }
+      return { password: explicit, remembered: false };
+    }
+    const saved = await credStore.getPassword(conn.user, conn.host, conn.port);
+    return { password: saved || '', remembered: !!saved };
   };
 
   const handle = async (req, res) => {
@@ -388,11 +444,147 @@ export function apply(ctx, config = {}) {
       sendJson(res, 200, { ok: true, path: path.resolve(picked) });
       return;
     }
+    /* 已保存的远程密码（仅返回键名，绝不返回明文或密文）。 */
+    if (req.method === 'GET' && subpath === '/project/remote-credentials') {
+      sendJson(res, 200, {
+        supported: credStore.supported(),
+        saved: await credStore.listKeys(),
+      });
+      return;
+    }
+    if (req.method === 'POST' && subpath === '/project/remote-credentials/clear') {
+      const body = await readJson(req);
+      const removed = await credStore.deletePassword(
+        body?.user, body?.host, body?.port
+      );
+      sendJson(res, 200, { ok: true, removed });
+      return;
+    }
+    /* 两步远程目录选择：只连接并列当前层目录，不切项目、不写设置。 */
+    if (req.method === 'POST' && subpath === '/project/remote-browse/close') {
+      const body = await readJson(req);
+      closeBrowseSession(String(body?.session || ''));
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (req.method === 'POST' && subpath === '/project/remote-browse') {
+      const body = await readJson(req);
+      const c = remoteConnOf(body);
+      if (c.host === '') throw httpError(400, 'invalid_host', '请输入远程主机地址。');
+      const rawPath = typeof body?.path === 'string' ? body.path : '/';
+      if (!rawPath.startsWith('/')) throw httpError(400, 'invalid_path', '远程目录必须是绝对路径。');
+      const parts = rawPath.split('/');
+      const out = [];
+      for (const p of parts) {
+        if (!p || p === '.') continue;
+        if (p === '..') { out.pop(); continue; }
+        out.push(p);
+      }
+      const dir = '/' + out.join('/');
+
+      let entry = c.session ? remoteBrowse.get(c.session) : null;
+      let session = c.session;
+      let remembered = false;
+      if (!entry) {
+        const pw = await resolveRemotePassword(c, body);
+        remembered = pw.remembered;
+        const io = new remoteFs.RemoteFs({
+          host: c.host, port: c.port, user: c.user,
+          password: pw.password,
+          privateKey: c.protocol === 'SFTP' ? '' : c.privateKey,
+          passphrase: c.protocol === 'SFTP' ? '' : c.passphrase
+        });
+        try { await io.connect(); } catch (error) {
+          const msg = String((error && error.message) || error);
+          const auth = /auth|permission|All configured authentication/i.test(msg);
+          throw httpError(auth ? 401 : 400, auth ? 'EAUTH' : 'EREMOTE', msg);
+        }
+        session = randomBytes(12).toString('hex');
+        entry = { io, lastAt: Date.now() };
+        remoteBrowse.set(session, entry);
+      } else {
+        entry.lastAt = Date.now();
+      }
+      try {
+        const st = await entry.io.stat(dir);
+        if (!st.isDirectory()) throw httpError(400, 'not_directory', `不是目录：${dir}`);
+        const rows = await entry.io.readdir(dir);
+        const dirs = rows.filter((r) => r.isDirectory).map((r) => r.name)
+          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+        sendJson(res, 200, {
+          ok: true, session, protocol: c.protocol,
+          host: c.host, port: c.port, user: c.user, remembered,
+          path: dir,
+          parent: dir === '/' ? '' : (dir.slice(0, dir.lastIndexOf('/')) || '/'),
+          dirs,
+        });
+      } catch (error) {
+        if (!c.session) closeBrowseSession(session);
+        throw error;
+      }
+      return;
+    }
     /* 打开工程目录 / 回到会话工作区（原版的工程切换）。 */
     if (req.method === 'POST' && subpath === '/project/open') {
       const body = await readJson(req);
       const target = typeof body?.path === 'string' ? body.path.trim() : '';
       if (target === '') throw httpError(400, 'invalid_path', '需要项目目录的绝对路径。');
+
+      let remoteUri = remoteFs.isRemote(target) ? target : '';
+      let creds = null;
+      if (body?.host) {
+        /* 两步流程：用第一步建立的挂起连接，直接打开第二步选中的目录。 */
+        const c = remoteConnOf(body);
+        if (c.host === '') throw httpError(400, 'invalid_host', '请输入远程主机地址。');
+        const dir = target.startsWith('/') ? target : '/';
+        remoteUri = remoteUriOf(c, dir);
+        const entry = c.session ? remoteBrowse.get(c.session) : null;
+        if (entry) {
+          remoteBrowse.delete(c.session);
+          creds = { existingIo: entry.io };
+        } else {
+          const pw = await resolveRemotePassword(c, body);
+          creds = {
+            password: pw.password,
+            privateKey: c.protocol === 'SFTP' ? '' : c.privateKey,
+            passphrase: c.protocol === 'SFTP' ? '' : c.passphrase
+          };
+        }
+      } else if (remoteUri !== '') {
+        const u0 = remoteFs.parse(remoteUri);
+        const pw = u0 ? await resolveRemotePassword({
+          user: u0.user, host: u0.host, port: u0.port
+        }, body) : { password: '' };
+        creds = {
+          password: pw.password,
+          privateKey: typeof body?.privateKey === 'string' ? body.privateKey : '',
+          passphrase: typeof body?.passphrase === 'string' ? body.passphrase : ''
+        };
+      }
+      if (remoteUri !== '') {
+        const u = remoteFs.parse(remoteUri);
+        if (!u || !u.dir.startsWith('/')) {
+          throw httpError(400, 'invalid_path', '远程地址格式应为 ssh://user@host:port/绝对路径');
+        }
+        try {
+          await ensureProject(remoteUri, creds);
+        } catch (error) {
+          if (creds && creds.existingIo) { try { creds.existingIo.close(); } catch { /* already gone */ } }
+          const status = error?.code === 'EAUTH' ? 401 : 400;
+          throw httpError(status, error?.code || 'EREMOTE', String((error && error.message) || error));
+        }
+        projectOverride = svc.getProjectRoot();
+        /* 凭据只留在内存，远程项目不写进 settings.json：重启后回到本地工作区，
+           用户从最近项目重开并重新输入认证信息，不会因凭据失效卡住所有请求。 */
+        const settings = { ...readSettingsSync(), projectRoot: '' };
+        await fs.mkdir(DATA_DIR, { recursive: true });
+        await fs.writeFile(SETTINGS_FILE, `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
+        sendJson(res, 200, {
+          ok: true, root: projectOverride, name: svc.projectName(projectOverride), remote: true
+        });
+        return;
+      }
+
       const resolved = path.resolve(target);
       let info = null;
       try { info = await fs.stat(resolved); } catch { info = null; }
@@ -463,14 +655,15 @@ export function apply(ctx, config = {}) {
 
     const sessionId = url.searchParams.get('session') ?? undefined;
     const root = resolveRoot(sessionId);
-    const files = createFileService(root);
+    const files = createFileService(root, svc.isRemoteRoot(root) ? svc.ioFor(root) : null);
+    const presetIo = remoteFs.isRemote(root) ? svc.ioFor(root) : null;
     const relative = url.searchParams.get('path') ?? '';
 
     if (req.method === 'GET' && (subpath === '/' || subpath === '/info')) {
       DIAG.info += 1;
       sendJson(res, 200, {
         root,
-        name: path.basename(root) || root,
+        name: svc.projectName(root) || root,
         platform: process.platform,
         origin: ctx.webServer.getOrigin?.() ?? '',
         version: '0.1.0',
@@ -583,11 +776,25 @@ export function apply(ctx, config = {}) {
       sendJson(res, 200, result);
       return;
     }
+    /* 本机缓存目录：只放远程索引的可丢弃副本，可一键清空。 */
+    if (req.method === 'GET' && subpath === '/index/cache-info') {
+      sendJson(res, 200, await svc.cacheInfo());
+      return;
+    }
+    if (req.method === 'POST' && subpath === '/index/cache/clear') {
+      const result = await svc.clearCache();
+      if (result.ok !== true) {
+        throw httpError(result.reason === 'building' ? 409 : 400,
+          result.reason || 'clear_failed', result.error || '清空缓存失败。');
+      }
+      sendJson(res, 200, result);
+      return;
+    }
     /* 索引范围向导：已存范围 + 项目识别 + 快捷排除按钮。 */
     if (req.method === 'GET' && subpath === '/index/scope') {
       await ensureProject(root);
       let detect;
-      try { detect = await scopePresets.detectProfile(root); }
+      try { detect = await scopePresets.detectProfile(root, presetIo); }
       catch { detect = { profileId: '', label: '未识别', confidence: 0 }; }
       const scope = await svc.loadScope(root);
       const lists = await scopePresets.listForRoot(root, detect);
@@ -656,8 +863,8 @@ export function apply(ctx, config = {}) {
     if (req.method === 'POST' && subpath === '/index/presets') {
       await ensureProject(root);
       const body = await readJson(req);
-      const remote = /^[^\\/@]+@[^:/]+:/.test(String(root));
-      const check = await scopePresets.validateExclude(root, body?.exclude, { skipCheck: remote });
+      const remote = remoteFs.isRemote(root);
+      const check = await scopePresets.validateExclude(root, body?.exclude, { skipCheck: remote, io: presetIo });
       if (check.errors.length > 0) {
         sendJson(res, 400, { ok: false, error: 'invalid_paths', errors: check.errors, exclude: check.ok });
         return;
@@ -704,9 +911,9 @@ export function apply(ctx, config = {}) {
         return;
       }
       let detect;
-      try { detect = await scopePresets.detectProfile(root); }
+      try { detect = await scopePresets.detectProfile(root, presetIo); }
       catch { detect = { profileId: '', label: '未识别' }; }
-      const fp = await scopePresets.fingerprint(root);
+      const fp = await scopePresets.fingerprint(root, presetIo);
       const prompt = scopePresets.buildAiPrompt(detect.label, fp, request);
       /* 未配置外部 AI 时不再抛 502：把提示词交回界面，由 DSH 助手完成后再粘回解析。 */
       if (!body || typeof body.baseUrl !== 'string' || body.baseUrl.trim() === '') {
@@ -740,8 +947,8 @@ export function apply(ctx, config = {}) {
         });
         return;
       }
-      const remote = /^[^\\/@]+@[^:/]+:/.test(String(root));
-      const check = await scopePresets.validateExclude(root, parsed.exclude, { skipCheck: remote });
+      const remote = remoteFs.isRemote(root);
+      const check = await scopePresets.validateExclude(root, parsed.exclude, { skipCheck: remote, io: presetIo });
       sendJson(res, 200, {
         ok: true,
         candidate: {
@@ -765,10 +972,10 @@ export function apply(ctx, config = {}) {
         return;
       }
       let detect;
-      try { detect = await scopePresets.detectProfile(root); }
+      try { detect = await scopePresets.detectProfile(root, presetIo); }
       catch { detect = { profileId: '', label: '未识别' }; }
-      const remote = /^[^\\/@]+@[^:/]+:/.test(String(root));
-      const check = await scopePresets.validateExclude(root, parsed.exclude, { skipCheck: remote });
+      const remote = remoteFs.isRemote(root);
+      const check = await scopePresets.validateExclude(root, parsed.exclude, { skipCheck: remote, io: presetIo });
       sendJson(res, 200, {
         ok: true,
         candidate: {
@@ -952,6 +1159,10 @@ export function apply(ctx, config = {}) {
       && (subpath === '/git/line' || subpath === '/git/extras'
         || subpath === '/git/commit' || subpath === '/git/diff')) {
       const gitRoot = resolveRoot(sessionId);
+      if (svc.isRemoteRoot(gitRoot)) {
+        sendJson(res, 200, { ok: false, reason: 'noGit', message: '远程项目暂不支持 Git 历史。', install: null });
+        return;
+      }
       const gitRel = url.searchParams.get('path') ?? '';
       if (gitRel === '' || gitRoot === '') {
         throw httpError(400, 'invalid_path', 'A project file path is required.');

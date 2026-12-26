@@ -24,7 +24,7 @@
  */
 
 const SCHEMA = 'ks-enhance/2';
-const PACK_REL = '.kernelscope/enhance.json';
+const PACK_REL = '.sourcelook/enhance.json';
 const MAX_BYTES = 1 << 20;
 
 /* 允许声明的符号种类：解析器只认这三种（成员要能挂到结构体上）。 */
@@ -63,7 +63,7 @@ function packPathOf(root) {
 /** 报告文本的落盘位置（和增强包同一个目录，agent 直接读就行）。 */
 function reportPathOf(root) {
   const r = String(root || '').replace(/[\\/]+$/, '');
-  return r + '/.kernelscope/report.txt';
+  return r + '/.sourcelook/report.txt';
 }
 
 /**
@@ -310,7 +310,7 @@ function reportText(meta, opts) {
     ? String(o.rootPath).replace(/[\\/]+$/, '') + '/' + PACK_REL
     : '<项目根>/' + PACK_REL;
   const lines = [];
-  lines.push((en ? '=== KernelScope parse report · ' : '=== KernelScope 解析报告 · ')
+  lines.push((en ? '=== SourceLook parse report · ' : '=== SourceLook 解析报告 · ')
     + (project || (en ? 'untitled project' : '未命名项目')) + ' ===');
   const nFiles = (meta && meta.files && meta.files.length) || 0;
   lines.push(en
@@ -511,7 +511,7 @@ function reportText(meta, opts) {
    **没有面板也要先有文件**（2026-10-22 E2）：导出报告时一并落盘，agent 直接读。
    面板上的可点/可筛以后再做。 */
 
-const PENDING_REL = '.kernelscope/pending.md';
+const PENDING_REL = '.sourcelook/pending.md';
 
 /** 台账的落盘位置（和报告、增强包同一个目录，便于一起提交）。 */
 function pendingPathOf(root) {
@@ -623,7 +623,7 @@ function pendingText(meta, opts) {
   const notes = o.notes || {};
   const lines = [];
   const project = o.project || (meta && meta.root) || '';
-  lines.push((en ? '# KernelScope pending list · ' : '# KernelScope 待解析清单 · ')
+  lines.push((en ? '# SourceLook pending list · ' : '# SourceLook 待解析清单 · ')
     + (project || (en ? 'untitled project' : '未命名项目')));
   lines.push('');
   if (en) {

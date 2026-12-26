@@ -19,6 +19,9 @@ test/fixture/scratch.txt
 
 # ---- 依赖与系统垃圾 ----
 node_modules/
+# 随插件一起发布的纯 JS SSH/SFTP 依赖（无原生模块，不要被上面的规则排除）
+!vendor/node_modules/
+!vendor/node_modules/**
 *.log
 .DS_Store
 Thumbs.db

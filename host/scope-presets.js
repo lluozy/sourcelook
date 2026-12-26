@@ -61,34 +61,57 @@ const BUILTIN = [
   },
 ];
 
-async function statOrNull(abs) {
-  try { return await fsp.stat(abs); } catch { return null; }
+const remoteFs = require('./remote-fs');
+
+/** 本地/远程统一的浅扫描 IO 适配器。 */
+function ioAdapter(io) {
+  if (!io) {
+    return {
+      readdir: (p) => fsp.readdir(p, { withFileTypes: true }),
+      stat: (p) => fsp.stat(p),
+      readText: (p) => fsp.readFile(p, 'utf8'),
+      join: (base, sub) => path.join(base, sub),
+    };
+  }
+  return {
+    readdir: (p) => io.readdir(p),
+    stat: (p) => io.stat(p),
+    readText: (p) => io.readText(p),
+    join: (base, sub) => remoteFs.join(base, sub),
+  };
 }
 
-async function fileContains(abs, pattern) {
+const isDir = (e) => typeof e.isDirectory === 'function' ? e.isDirectory() : !!e.isDirectory;
+
+async function statOrNull(io, abs) {
+  try { return await io.stat(abs); } catch { return null; }
+}
+
+async function fileContains(io, abs, pattern) {
   try {
-    const stat = await fsp.stat(abs);
+    const stat = await io.stat(abs);
     if (!stat.isFile() || stat.size > 512 * 1024) return false;
-    const text = await fsp.readFile(abs, 'utf8');
+    const text = await io.readText(abs);
     return new RegExp(pattern, 'm').test(text);
   } catch {
     return false;
   }
 }
 
-/* 浅扫描根目录：只在根上读几个标志文件。远程/不可读时返回 unknown。 */
-async function detectProfile(root) {
+/* 浅扫描根目录：只在根上读几个标志文件。不可读时返回 unknown。 */
+async function detectProfile(root, io) {
+  const a = ioAdapter(io);
   const unknown = { profileId: '', label: '未识别', confidence: 0, matched: 0, total: 0, root };
   let entries = null;
   try {
-    entries = await fsp.readdir(root, { withFileTypes: true });
+    entries = await a.readdir(root);
   } catch {
     return unknown;
   }
   const dirNames = new Set();
   const fileNames = new Set();
   for (const entry of entries) {
-    if (entry.isDirectory()) dirNames.add(entry.name);
+    if (isDir(entry)) dirNames.add(entry.name);
     else fileNames.add(entry.name);
   }
 
@@ -102,7 +125,7 @@ async function detectProfile(root) {
       total += 1;
       const first = rel.split('/')[0];
       if (rel.includes('/') || !fileNames.has(first)) {
-        if (await statOrNull(path.join(root, rel))) score += 1;
+        if (await statOrNull(a, a.join(root, rel))) score += 1;
       } else {
         score += 1;
       }
@@ -111,7 +134,7 @@ async function detectProfile(root) {
       total += 1;
       const first = rel.split('/')[0];
       if (rel.includes('/') || !dirNames.has(first)) {
-        const st = await statOrNull(path.join(root, rel));
+        const st = await statOrNull(a, a.join(root, rel));
         if (st && st.isDirectory()) score += 1;
       } else {
         score += 1;
@@ -119,7 +142,7 @@ async function detectProfile(root) {
     }
     for (const rule of spec.contains || []) {
       total += 1;
-      if (rule && rule.path && rule.pattern && await fileContains(path.join(root, rule.path), rule.pattern)) {
+      if (rule && rule.path && rule.pattern && await fileContains(a, a.join(root, rule.path), rule.pattern)) {
         score += 1;
       }
     }
@@ -140,13 +163,13 @@ async function detectProfile(root) {
   return best || unknown;
 }
 
-async function listNames(root, rel, cap) {
+async function listNames(root, rel, cap, a) {
   try {
-    const entries = await fsp.readdir(path.join(root, rel), { withFileTypes: true });
+    const entries = await a.readdir(a.join(root, rel));
     return entries
-      .filter((e) => e.isDirectory())
+      .filter(isDir)
       .map((e) => e.name)
-      .sort((a, b) => a.localeCompare(b))
+      .sort((x, y) => x.localeCompare(y))
       .slice(0, cap);
   } catch {
     return [];
@@ -154,21 +177,22 @@ async function listNames(root, rel, cap) {
 }
 
 /* 给 AI 的项目指纹：真实存在的顶层结构，避免它编造路径。 */
-async function fingerprint(root) {
+async function fingerprint(root, io) {
+  const a = ioAdapter(io);
   let top = [];
   try {
-    const entries = await fsp.readdir(root, { withFileTypes: true });
+    const entries = await a.readdir(root);
     top = entries
-      .filter((e) => e.isDirectory())
+      .filter(isDir)
       .map((e) => e.name)
-      .sort((a, b) => a.localeCompare(b))
+      .sort((x, y) => x.localeCompare(y))
       .slice(0, 160);
   } catch { /* unreadable */ }
   return {
     topDirs: top,
-    arch: await listNames(root, 'arch', 120),
-    drivers: await listNames(root, 'drivers', 200),
-    netEthernet: await listNames(root, 'drivers/net/ethernet', 120),
+    arch: await listNames(root, 'arch', 120, a),
+    drivers: await listNames(root, 'drivers', 200, a),
+    netEthernet: await listNames(root, 'drivers/net/ethernet', 120, a),
   };
 }
 
@@ -282,7 +306,8 @@ async function validateExclude(root, excludes, options) {
     seen.add(rel);
     if (rel === '.*') { ok.push(rel); continue; }   // 通配：排除所有点开头目录
     if (!skip) {
-      const st = await statOrNull(path.join(root, rel));
+      const a = ioAdapter(options && options.io);
+      const st = await statOrNull(a, a.join(root, rel));
       if (!st) { errors.push({ path: rel, reason: 'not_found' }); continue; }
     }
     ok.push(rel);

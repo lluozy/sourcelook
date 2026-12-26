@@ -215,11 +215,65 @@ function projectName(root) {
   return path.basename(root) || root;
 }
 
-/** 本地临时缓存：远程索引下载到这里再打开（userData 里不放远程索引）。 */
+/* 远程项目的本机缓存统一收拢到这一个目录：里面全是「可随时丢弃的副本」，
+   项目与索引弹层直接显示这个目录，并允许一键清空。权威索引始终在远端。 */
+const CACHE_DIR = path.join(os.tmpdir(), 'sourcelook-cache');
+
 function remoteIndexCache(root) {
   const h = crypto.createHash('sha1').update(String(root)).digest('hex').slice(0, 16);
-  const base = path.join(os.tmpdir(), 'sourcelook-remote-' + h);
-  return { db: base + '.crdb', meta: base + '.json' };
+  return {
+    dir: CACHE_DIR,
+    db: path.join(CACHE_DIR, 'remote-' + h + '.crdb'),
+    meta: path.join(CACHE_DIR, 'remote-' + h + '.json')
+  };
+}
+
+/** 缓存目录的现状（大小 / 文件数），供「项目与索引」弹层展示。 */
+async function cacheInfo() {
+  const dir = CACHE_DIR;
+  let files = 0;
+  let bytes = 0;
+  try {
+    const rows = await fsp.readdir(dir, { withFileTypes: true });
+    for (const row of rows) {
+      if (!row.isFile()) continue;
+      try {
+        const st = await fsp.stat(path.join(dir, row.name));
+        files += 1;
+        bytes += st.size;
+      } catch { /* disappeared */ }
+    }
+  } catch { /* no cache dir yet */ }
+  return { dir, files, bytes };
+}
+
+/** 清空全部本机缓存副本。只删缓存目录里的普通文件，绝不碰项目源码与权威索引。 */
+async function clearCache() {
+  if (indexBuilding) return { ok: false, reason: 'building', error: '索引正在构建中，请先取消索引再清空缓存。' };
+  if (indexDeleting) return { ok: false, reason: 'deleting', error: '正在删除索引，请稍后再试。' };
+  /* Windows 上文件仍被 index-store 打开着会删不掉，先关句柄并清内存缓存。 */
+  closeAuxiliary();
+  indexCache = null;
+  fileListCache = null;
+  scopeStatsCache = null;
+  memberTextCache.clear();
+  localScope.clear();
+  let removed = 0;
+  let bytes = 0;
+  try {
+    const rows = await fsp.readdir(CACHE_DIR, { withFileTypes: true });
+    for (const row of rows) {
+      if (!row.isFile()) continue;
+      const file = path.join(CACHE_DIR, row.name);
+      try {
+        const st = await fsp.stat(file);
+        await fsp.unlink(file);
+        removed += 1;
+        bytes += st.size;
+      } catch { /* ignore single file failure */ }
+    }
+  } catch { /* no cache dir yet */ }
+  return { ok: true, removed, bytes, state: indexState(), cache: await cacheInfo() };
 }
 
 /* 索引构建的进度与取消（同一时刻只会有一个构建）。
@@ -271,29 +325,30 @@ async function setProjectRoot(root, creds) {
        SFTP 连接。省一次握手，更要紧的是只用密码认证的机器切目录时不必再输一遍
        密码 —— RemoteFs 把 opts（含密码）留在内存里，连接掉了 _op 会自己重连。 */
     const prev = remote;
-    const reuse = prev && prev.user === u.user && prev.host === u.host
+    const taken = creds && creds.existingIo;
+    const reuse = !taken && prev && prev.user === u.user && prev.host === u.host
       && Number(prev.port) === Number(u.port) ? prev : null;
-    const io = reuse ? reuse.io : new remoteFs.RemoteFs({
+    const io = reuse ? reuse.io : (taken || new remoteFs.RemoteFs({
       host: u.host,
       port: u.port,
       user: u.user,
       password: creds && creds.password,
       privateKey: creds && creds.privateKey,
       passphrase: creds && creds.passphrase
-    });
+    }));
     let st;
     try {
-      if (!reuse) await io.connect();
+      if (!reuse && !taken) await io.connect();
       st = await io.stat(u.dir);
     } catch (err) {
-      if (!reuse) { try { await io.close(); } catch { /* already gone */ } }
+      if (!reuse && !taken) { try { await io.close(); } catch { /* already gone */ } }
       const msg = String((err && err.message) || err || '');
       const e = new Error('无法访问 ' + u.user + '@' + u.host + ':' + u.dir + ' —— ' + msg);
       e.code = /auth|permission|All configured authentication/i.test(msg) ? 'EAUTH' : 'EREMOTE';
       throw e;
     }
     if (!st.isDirectory()) {
-      if (!reuse) { try { await io.close(); } catch { /* already gone */ } }
+      if (!reuse && !taken) { try { await io.close(); } catch { /* already gone */ } }
       const e = new Error('不是目录: ' + u.dir);
       e.code = 'ENOTDIR';
       throw e;
@@ -596,10 +651,10 @@ async function adoptLegacyIndex(root) {
   }
 }
 
-/* 远程项目的索引存放在**项目自己的** <root>/.kernelscope/ 里：那台机器上的
-   源码是人家的，不能往 userData 里塞（本地索引只在打开时临时下载一份）。
+/* 远程项目的索引存放在**项目自己的** <root>/.sourcelook/ 里：与本地项目同构，
+   换机器打开同一个项目仍有现成索引；本机只留可随时丢弃的临时副本。
    文件名固定，因为一个项目目录只有一个索引。 */
-const REMOTE_INDEX_DIR = '.kernelscope';
+const REMOTE_INDEX_DIR = '.sourcelook';
 const REMOTE_INDEX_JSON = 'index.json';
 const REMOTE_INDEX_DB = 'index.crdb';
 
@@ -877,7 +932,7 @@ async function renameWithRetry(from, to) {
  * files locked. If the save fails, it is reopened against the intact old file.
  */
 /**
- * 远程项目的保存：**索引本体写到远端** `<root>/.kernelscope/index.crdb`。
+ * 远程项目的保存：**索引本体写到远端** `<root>/.sourcelook/index.crdb`。
  *
  * 本地只留一份临时副本（os.tmpdir），用途是给 index-store 打开查询——它是
  * 同步文件 IO，不能边下载边查。副本按 size+mtime 与远端校验，重建后无需
@@ -1329,7 +1384,7 @@ async function scanMacroTable(root, paths) {
 
 /* 注意 `pjoin` 只收两个参数（base, sub）—— 多传的会被丢掉，path.join 到目录上
    → writeFile EISDIR（2026-10-23 踩过一次，日志就这么静默没写出来）。 */
-function deriveLogPath(root) { return pjoin(root, '.kernelscope/derive-log.json'); }
+function deriveLogPath(root) { return pjoin(root, '.sourcelook/derive-log.json'); }
 
 /** 上一次自动推导的结果（面板显示"工具已经做了多少"）。 */
 async function readDeriveLog(root) {
@@ -1342,8 +1397,10 @@ async function readDeriveLog(root) {
 
 async function writeDeriveLog(root, log) {
   try {
-    await fsp.mkdir(pjoin(root, '.kernelscope'), { recursive: true });
-    await fsp.writeFile(deriveLogPath(root), JSON.stringify(log, null, 2), 'utf8');
+    const io = ioFor(root);
+    const file = deriveLogPath(root);
+    await io.mkdirp(remoteFs.dirname(file));
+    await io.writeFile(file, JSON.stringify(log, null, 2));
   } catch { /* 写不了就算了，不影响索引 */ }
 }
 
@@ -1457,7 +1514,7 @@ async function buildIndex(root, options) {
   /* 扫描结束:总数已知,进入解析阶段。 */
   reportParsed(0, paths.length, []);
 
-  /* L4：项目自己的宏知识（`.kernelscope/enhance.json`）。没有就退回内置表，
+  /* L4：项目自己的宏知识（`.sourcelook/enhance.json`）。没有就退回内置表，
      行为与没有这一层时逐字节一致 —— 增强包永远是可选的。 */
   const enh = await readEnhancePack(root);
   tsIndex.setEnhance(enh.pack);
@@ -1895,10 +1952,60 @@ function cancelBuild() {
  * 范围配置（scope.json）不动：重建时沿用原来的排除/保留设置。
  * 构建中不允许删除，避免旧构建随后又把索引写回来。
  */
+/** 远程项目的删除索引：远端 <root>/.sourcelook/ 两份索引 + 本机临时副本。 */
+async function deleteRemoteIndex(root) {
+  const io = ioFor(root);
+  const dir = remoteFs.join(root, REMOTE_INDEX_DIR);
+  let st;
+  try { st = await io.stat(dir); } catch {
+    return { ok: true, removed: [], state: indexState() };
+  }
+  if (!st.isDirectory()) {
+    return { ok: false, reason: 'unsafePath', error: '远程索引目录不是目录，已拒绝删除。' };
+  }
+  const stamp = process.pid + '-' + Date.now();
+  const staged = [];
+  try {
+    for (const file of [indexFileFor(root), binaryFileFor(root)]) {
+      try { await io.stat(file); } catch { continue; }
+      const tmp = file + '.deleting-' + stamp;
+      await io.rename(file, tmp);
+      staged.push({ file, tmp });
+    }
+  } catch (error) {
+    let rolledBack = true;
+    for (const item of staged.reverse()) {
+      try { await io.rename(item.tmp, item.file); } catch { rolledBack = false; }
+    }
+    if (!rolledBack && root === projectRoot) {
+      indexCache = null;
+      closeAuxiliary();
+    }
+    return { ok: false, reason: 'deleteFailed', error: String((error && error.message) || error) };
+  }
+  for (const item of staged) {
+    try { await io.unlink(item.tmp); } catch { /* 已从活动位置移走 */ }
+  }
+  /* 本机副本同步清掉，避免 size+mtime 侥幸命中把已删索引当成还在。 */
+  const cache = remoteIndexCache(root);
+  for (const file of [cache.db, cache.meta]) {
+    try { await fsp.unlink(file); } catch { /* none */ }
+  }
+  if (root === projectRoot) {
+    indexCache = null;
+    closeAuxiliary();
+  }
+  return { ok: true, removed: staged.map((item) => item.file), state: indexState() };
+}
+
 async function deleteIndex() {
   if (!projectRoot) return { ok: false, reason: 'noProject', error: '还没有打开项目' };
   if (indexBuilding) return { ok: false, reason: 'building', error: '索引正在构建中，请先取消索引再删除。' };
   const root = projectRoot;
+  if (isRemoteRoot(root)) {
+    indexDeleting = true;
+    try { return await deleteRemoteIndex(root); } finally { indexDeleting = false; }
+  }
   const dir = localIndexDir(root);
   /* 项目内的索引目录不允许是符号链接：否则删除会跟随链接删到项目外。 */
   if (dir !== cacheDir) {
@@ -1962,17 +2069,17 @@ async function deleteIndex() {
 
 /* ---- 索引范围：项目内持久化 + 预览统计 --------------------------------- */
 
-/* 只存项目相对路径；本地项目落在 <root>/.sourcelook/config/scope.json。 */
+/* 只存项目相对路径；本地/远程都落在项目自己的 <root>/.sourcelook/config/scope.json，
+   这样本机缓存目录里只留可随时丢弃的副本。 */
 function scopeConfigFile(root) {
-  if (isRemoteRoot(root)) {
-    return path.join(os.tmpdir(), 'sourcelook-scope-' + rootHash(root) + '.json');
-  }
-  return path.join(root, LOCAL_INDEX_DIR, 'config', 'scope.json');
+  return isRemoteRoot(root)
+    ? remoteFs.join(root, LOCAL_INDEX_DIR + '/config/scope.json')
+    : path.join(root, LOCAL_INDEX_DIR, 'config', 'scope.json');
 }
 
 async function loadScope(root) {
   try {
-    const raw = await fsp.readFile(scopeConfigFile(root), 'utf8');
+    const raw = await ioFor(root).readText(scopeConfigFile(root));
     const data = JSON.parse(raw);
     return {
       excludes: scopeList(data && data.excludes),
@@ -1997,9 +2104,10 @@ async function saveScope(root, scope) {
     silent: scopeList(scope && scope.silent),
     updatedAt: Date.now()
   };
+  const io = ioFor(root);
   const file = scopeConfigFile(root);
-  await fsp.mkdir(path.dirname(file), { recursive: true });
-  await fsp.writeFile(file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  await io.mkdirp(remoteFs.dirname(String(file).replace(/\\/g, '/')));
+  await io.writeFile(file, JSON.stringify(payload, null, 2) + '\n');
   return payload;
 }
 
@@ -4627,7 +4735,7 @@ async function enhanceReport(lang) {
 }
 
 /**
- * 把报告写到 `<项目>/.kernelscope/report.txt`。
+ * 把报告写到 `<项目>/.sourcelook/report.txt`。
  *
  * WHY 要落盘：报告是给 AI / Agent 的需求书，agent 能直接读文件，就不用人工
  * 复制粘贴（2026-10-22）。写在同一目录下，和增强包放一起，便于一起提交。
@@ -5206,6 +5314,11 @@ module.exports = {
   getProjectRoot,
   setProjectRoot,
   closeRemote,
+  isRemoteRoot,
+  ioFor,
+  projectName,
+  cacheInfo,
+  clearCache,
   projectInfo,
   buildTree,
   buildIndex,

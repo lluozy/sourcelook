@@ -1,2 +1,10 @@
 SourceLook
 Copyright 2026 Luozy
+
+This product includes software developed by third parties:
+- ssh2 1.17.0 (MIT License)
+- asn1 0.2.6 (MIT License)
+- bcrypt-pbkdf 1.0.2 (BSD-3-Clause / ISC License)
+- safer-buffer 2.1.2 (MIT License)
+- tweetnacl 0.14.5 (Public Domain)
+Their license texts are included alongside the packages under vendor/node_modules/.

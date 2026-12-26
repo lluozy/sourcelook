@@ -118,9 +118,7 @@ Linux 内核这种大项目不需要每个目录都建索引。点标题栏的�
 
 在 DSH 聊天框里直接发：
 
-```text
 请按 https://gitee.com/luozy-src/sourcelook 的 README 安装 SourceLook：下载最新 Release，解压到固定目录，再用 plugin_manager 安装。
-```
 
 DSH 会读取仓库说明，下载 Release、解压，再调用 `plugin_manager`；安装过程可能需要你确认 **Full access** 一次。
 
@@ -139,7 +137,7 @@ https://gitee.com/luozy-src/sourcelook/releases
 解压后会得到一个 `SourceLook-<版本>` 文件夹，这**就是插件目录**。放到一个固定的位置，例如：
 
 ```text
-D:\tools\SourceLook-1.5.190\
+D:\tools\SourceLook-1.5.191\
 ```
 
 如果暂时没有 Release，才用仓库页的 **克隆/下载 → 下载 ZIP** 下载源码包；解压后的根目录同样有 `package.json`。
@@ -149,7 +147,7 @@ D:\tools\SourceLook-1.5.190\
 插件目录就是包含 `package.json` 的那一层。正确结构类似：
 
 ```text
-D:\tools\SourceLook-1.5.190\
+D:\tools\SourceLook-1.5.191\
   package.json
   index.js
   client.js
@@ -166,10 +164,10 @@ D:\tools\SourceLook-1.5.190\
 在 DSH 的聊天框里直接说：
 
 ```text
-用 plugin_manager 安装本地插件：action=install_bundle，target=D:\tools\SourceLook-1.5.190
+用 plugin_manager 安装本地插件：action=install_bundle，target=D:\tools\SourceLook-1.5.191
 ```
 
-也可以说“帮我安装这个本地 DSH 插件，目录是 `D:\tools\SourceLook-1.5.190`”，DSH 会调用 `plugin_manager` 完成安装。
+也可以说“帮我安装这个本地 DSH 插件，目录是 `D:\tools\SourceLook-1.5.191`”，DSH 会调用 `plugin_manager` 完成安装。
 安装会执行插件代码，DSH 可能要求你确认 **Full access / 批准一次**。
 
 安装完成后：

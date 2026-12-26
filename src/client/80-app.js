@@ -367,6 +367,31 @@
       const [projectPath, setProjectPath] = useState('');
       const [projectBusy, setProjectBusy] = useState(false);
       const [projectError, setProjectError] = useState(null);
+      /* 远程目录（两步：连接信息 → 选择远程目录）：凭据只在内存里，绝不落盘。 */
+      const [remoteAuthOpen, setRemoteAuthOpen] = useState(false);
+      const [remoteStep, setRemoteStep] = useState(1);
+      const [remoteProtocol, setRemoteProtocol] = useState('SSH');
+      const [remoteHost, setRemoteHost] = useState('');
+      const [remotePort, setRemotePort] = useState('22');
+      const [remoteUser, setRemoteUser] = useState('root');
+      const [remotePaste, setRemotePaste] = useState('');
+      const [remotePassword, setRemotePassword] = useState('');
+      const [remoteRemember, setRemoteRemember] = useState(true);
+      const [remoteSavedKeys, setRemoteSavedKeys] = useState([]);
+      const [remoteUsingSaved, setRemoteUsingSaved] = useState(false);
+      const [remoteKeyPath, setRemoteKeyPath] = useState('');
+      const [remotePassphrase, setRemotePassphrase] = useState('');
+      const [remoteBusy, setRemoteBusy] = useState(false);
+      const [remoteError, setRemoteError] = useState(null);
+      const [remoteSession, setRemoteSession] = useState('');
+      const [remoteBrowsePath, setRemoteBrowsePath] = useState('/');
+      const [remoteBrowseParent, setRemoteBrowseParent] = useState('');
+      const [remoteBrowseDirs, setRemoteBrowseDirs] = useState([]);
+      /* 本机缓存目录（远程索引副本）：可一键清空。 */
+      const [cacheInfo, setCacheInfo] = useState(null);
+      const [clearCacheOpen, setClearCacheOpen] = useState(false);
+      const [clearCacheError, setClearCacheError] = useState('');
+      const [clearCacheBusy, setClearCacheBusy] = useState(false);
       const [recentProjects, setRecentProjects] = useState(readRecentProjects);
       const [showAllProjects, setShowAllProjects] = useState(false);
       const [projectMenuOpen, setProjectMenuOpen] = useState(false);
@@ -1019,11 +1044,11 @@
         return () => { alive = false; };
       }, [enhanceOpen]);
 
-      const openProjectPath = useCallback(async (target) => {
+      const openProjectPath = useCallback(async (target, opts) => {
         const wanted = String(target || '').trim();
         if (wanted === '') {
           setProjectError('请输入项目目录的绝对路径。');
-          return;
+          return { ok: false, error: '请输入项目目录的绝对路径。' };
         }
         setProjectBusy(true);
         setProjectError(null);
@@ -1042,12 +1067,222 @@
             return next;
           });
           flashStatus(`已打开项目：${data.root}`, 'success');
+          return { ok: true };
         } catch (error) {
-          setProjectError(errorText(error, tRef.current));
+          const message = errorText(error, tRef.current);
+          if (opts?.showError !== false) setProjectError(message);
+          return { ok: false, error: message };
         } finally {
           setProjectBusy(false);
         }
       }, [flashStatus]);
+
+      const parseSshUri = (text) => {
+        const m = /^ssh:\/\/([^@/]+)@([^:/]+)(?::(\d+))?(\/.*)?$/i.exec(String(text || '').trim());
+        if (!m) return null;
+        let user = m[1];
+        try { user = decodeURIComponent(user); } catch { /* keep raw */ }
+        return { user, host: m[2], port: m[3] || '22', dir: m[4] || '/' };
+      };
+
+      const openRemoteDialog = useCallback((prefillUri) => {
+        const parsed = typeof prefillUri === 'string' ? parseSshUri(prefillUri) : null;
+        setRemoteStep(1);
+        setRemoteProtocol('SSH');
+        setRemoteHost(parsed ? parsed.host : remoteHost);
+        setRemotePort(parsed ? parsed.port : remotePort);
+        setRemoteUser(parsed ? parsed.user : remoteUser);
+        setRemotePaste('');
+        setRemotePassword('');
+        setRemotePassphrase('');
+        setRemoteError(null);
+        setRemoteSession('');
+        setRemoteBrowseDirs([]);
+        setRemoteBrowsePath('/');
+        setRemoteBrowseParent('');
+        setRemoteUsingSaved(false);
+        setRemoteAuthOpen(true);
+        void api('/project/remote-credentials', undefined, sessionRef.current)
+          .then((data) => setRemoteSavedKeys(Array.isArray(data?.saved) ? data.saved : []))
+          .catch(() => setRemoteSavedKeys([]));
+      }, [remoteHost, remotePort, remoteUser]);
+
+      /* 最近项目里的远程项：先用已保存的密码/默认密钥直连打开，
+         只有连不上才回退到两步弹窗让用户重新输入认证。 */
+      const openRecentProject = useCallback((item) => {
+        if (!/^ssh:\/\//i.test(item)) {
+          void openProjectPath(item);
+          return;
+        }
+        void openProjectPath(item, { showError: false }).then((res) => {
+          if (res?.ok) return;
+          openRemoteDialog(item);
+          setRemoteError(res?.error || '自动连接失败，请重新输入认证信息。');
+        });
+      }, [openProjectPath, openRemoteDialog]);
+
+      const closeRemoteDialog = useCallback((releaseSession) => {
+        const sid = remoteSession;
+        if (releaseSession && sid) {
+          void api('/project/remote-browse/close', {
+            method: 'POST', body: JSON.stringify({ session: sid }),
+          }, sessionRef.current).catch(() => {});
+        }
+        setRemoteAuthOpen(false);
+        setRemotePassword('');
+        setRemotePassphrase('');
+        setRemoteSession('');
+        setRemoteError(null);
+      }, [remoteSession]);
+
+      const remoteSavedKey = `${remoteUser.trim() || 'root'}@${remoteHost.trim().toLowerCase()}:${Number(remotePort) || 22}`;
+      const remoteHasSaved = remoteSavedKeys.includes(remoteSavedKey);
+
+      const clearRemotePassword = useCallback(async () => {
+        try {
+          await api('/project/remote-credentials/clear', {
+            method: 'POST',
+            body: JSON.stringify({
+              user: remoteUser.trim() || 'root',
+              host: remoteHost.trim(),
+              port: Number(remotePort) || 22,
+            }),
+          }, sessionRef.current);
+          setRemoteSavedKeys((previous) => previous.filter((k) => k !== remoteSavedKey));
+          setRemoteUsingSaved(false);
+          setRemotePassword('');
+          flashHint('已清除该主机的已保存密码');
+        } catch {
+          flashHint('清除已保存密码失败', 'error');
+        }
+      }, [remoteUser, remoteHost, remotePort, remoteSavedKey, flashHint]);
+
+      const remoteConnBody = useCallback(() => ({
+        protocol: remoteProtocol,
+        host: remoteHost.trim(),
+        port: Number(remotePort) || 22,
+        user: remoteUser.trim() || 'root',
+        password: remotePassword,
+        remember: remoteRemember,
+        privateKey: remoteProtocol === 'SSH' ? remoteKeyPath.trim() : '',
+        passphrase: remoteProtocol === 'SSH' ? remotePassphrase : '',
+      }), [remoteProtocol, remoteHost, remotePort, remoteUser, remotePassword, remoteRemember, remoteKeyPath, remotePassphrase]);
+
+      const remoteNextStep = useCallback(async () => {
+        if (remoteHost.trim() === '') {
+          setRemoteError('请输入远程主机 IP 或域名。');
+          return;
+        }
+        setRemoteBusy(true);
+        setRemoteError(null);
+        try {
+          const data = await api('/project/remote-browse', {
+            method: 'POST',
+            body: JSON.stringify({ ...remoteConnBody(), path: '/' }),
+          }, sessionRef.current);
+          if (data?.ok !== true) throw new Error(data?.error || '连接失败');
+          setRemoteSession(data.session || '');
+          setRemoteBrowsePath(data.path || '/');
+          setRemoteBrowseParent(data.parent || '');
+          setRemoteBrowseDirs(Array.isArray(data.dirs) ? data.dirs : []);
+          setRemoteUsingSaved(!!data.remembered);
+          if (data.remembered) setRemotePassword('');
+          setRemoteStep(2);
+          if (data.remembered === false) {
+            void api('/project/remote-credentials', undefined, sessionRef.current)
+              .then((d) => setRemoteSavedKeys(Array.isArray(d?.saved) ? d.saved : []))
+              .catch(() => {});
+          }
+        } catch (error) {
+          setRemoteError(errorText(error, tRef.current));
+        } finally {
+          setRemoteBusy(false);
+        }
+      }, [remoteHost, remoteConnBody]);
+
+      const remoteBrowse = useCallback(async (target) => {
+        setRemoteBusy(true);
+        setRemoteError(null);
+        try {
+          const data = await api('/project/remote-browse', {
+            method: 'POST',
+            body: JSON.stringify({ ...remoteConnBody(), session: remoteSession, path: target }),
+          }, sessionRef.current);
+          if (data?.ok !== true) throw new Error(data?.error || '读取目录失败');
+          setRemoteSession(data.session || remoteSession);
+          setRemoteBrowsePath(data.path || '/');
+          setRemoteBrowseParent(data.parent || '');
+          setRemoteBrowseDirs(Array.isArray(data.dirs) ? data.dirs : []);
+        } catch (error) {
+          setRemoteError(errorText(error, tRef.current));
+        } finally {
+          setRemoteBusy(false);
+        }
+      }, [remoteConnBody, remoteSession]);
+
+      const remoteConfirmOpen = useCallback(async () => {
+        setRemoteBusy(true);
+        setRemoteError(null);
+        try {
+          const data = await api('/project/open', {
+            method: 'POST',
+            body: JSON.stringify({
+              ...remoteConnBody(),
+              session: remoteSession,
+              path: remoteBrowsePath,
+            }),
+          }, sessionRef.current);
+          if (data?.ok !== true) throw new Error(data?.error || '打开失败');
+          setProjectOpen(false);
+          setRemoteAuthOpen(false);
+          setRemotePassword('');
+          setRemotePassphrase('');
+          setRemoteSession('');
+          setProjectPath('');
+          setInfoReload((value) => value + 1);
+          setRecentProjects((previous) => {
+            const next = [data.root, ...previous.filter((item) => item !== data.root)].slice(0, 30);
+            writeRecentProjects(next);
+            return next;
+          });
+          flashStatus(`已打开远程项目：${data.root}`, 'success');
+        } catch (error) {
+          setRemoteError(errorText(error, tRef.current));
+        } finally {
+          setRemoteBusy(false);
+        }
+      }, [remoteConnBody, remoteSession, remoteBrowsePath, flashStatus]);
+
+      const loadCacheInfo = useCallback(async () => {
+        try {
+          const data = await api('/index/cache-info', undefined, sessionRef.current);
+          setCacheInfo(data);
+        } catch { setCacheInfo(null); }
+      }, []);
+      useEffect(() => {
+        if (pathOpen) void loadCacheInfo();
+      }, [pathOpen, loadCacheInfo]);
+
+      const clearCacheNow = useCallback(async () => {
+        if (clearCacheBusy) return;
+        setClearCacheBusy(true);
+        setClearCacheError('');
+        try {
+          const data = await api('/index/cache/clear', { method: 'POST' }, sessionRef.current);
+          if (data?.ok !== true) {
+            setClearCacheError(data?.error?.message || '清空缓存失败。');
+            return;
+          }
+          setCacheInfo(data.cache || await api('/index/cache-info', undefined, sessionRef.current));
+          if (data.state) setIndexInfo(data.state);
+          setClearCacheOpen(false);
+          flashHint(`已清空 ${data.removed || 0} 个缓存文件`);
+        } catch (error) {
+          setClearCacheError(error?.data?.error?.message || '清空缓存失败。');
+        } finally {
+          setClearCacheBusy(false);
+        }
+      }, [clearCacheBusy, flashHint]);
 
       const loadDir = useCallback(async (target) => {
         setDirLoading(true);
@@ -7030,6 +7265,207 @@ h('button', {
       ),
       )) : null;
 
+      const remoteAuthPanel = remoteAuthOpen ? h('div', {
+        className: 'sl-overlay',
+        role: 'presentation',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) closeRemoteDialog(true);
+        },
+      },
+      h('div', {
+        className: 'sl-about sl-project-browser',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': remoteStep === 1 ? '打开远程目录 · 连接信息' : '打开远程目录 · 选择目录',
+      },
+      h('div', { className: 'sl-about-head' },
+        h('div', { className: 'sl-about-brand', style: { fontSize: '17px' } },
+          remoteStep === 1 ? '打开远程目录（第 1 步 / 2）：连接信息' : '打开远程目录（第 2 步 / 2）：选择目录'),
+        h('button', {
+          type: 'button', className: 'sl-icon-btn', title: '关闭',
+          onClick: () => closeRemoteDialog(true),
+        }, h(Icon, { name: 'close', size: 14 })),
+      ),
+      remoteStep === 1 ? h(Fragment, null,
+        h('p', { className: 'sl-about-lead' },
+          '先连接远程主机，下一步再浏览并选择项目目录。源码和索引都保存在远程项目的 .sourcelook/ 下。'),
+        h('div', { className: 'sl-remote-row' },
+          h('select', {
+            className: 'sl-remote-select',
+            value: remoteProtocol,
+            'aria-label': '连接方式',
+            onChange: (event) => setRemoteProtocol(event.target.value),
+          },
+          h('option', { value: 'SSH' }, 'SSH（默认）'),
+          h('option', { value: 'SFTP' }, 'SFTP'),
+          ),
+          h('input', {
+            className: 'sl-remote-input sl-remote-host',
+            value: remoteHost,
+            spellCheck: false,
+            placeholder: 'IP 地址或域名',
+            'aria-label': '远程主机地址',
+            onChange: (event) => setRemoteHost(event.target.value),
+          }),
+          h('input', {
+            className: 'sl-remote-input sl-remote-port',
+            value: remotePort,
+            spellCheck: false,
+            placeholder: '端口',
+            'aria-label': '端口',
+            onChange: (event) => setRemotePort(event.target.value),
+          }),
+        ),
+        h('div', { className: 'sl-remote-row' },
+          h('span', { className: 'sl-remote-label' }, '用户名'),
+          h('input', {
+            className: 'sl-remote-input',
+            value: remoteUser,
+            spellCheck: false,
+            placeholder: 'root',
+            'aria-label': '用户名',
+            onChange: (event) => setRemoteUser(event.target.value),
+          }),
+        ),
+        h('input', {
+          className: 'sl-project-input',
+          type: 'password',
+          value: remotePassword,
+          placeholder: remoteProtocol === 'SFTP'
+            ? '密码（SFTP 方式必填）'
+            : '密码（可选；留空则尝试本机默认密钥）',
+          'aria-label': 'SSH 密码',
+          onChange: (event) => setRemotePassword(event.target.value),
+        }),
+        h('div', { className: 'sl-remote-row sl-remote-remember' },
+          h('label', { className: 'sl-remote-check' },
+            h('input', {
+              type: 'checkbox',
+              checked: remoteRemember,
+              onChange: (event) => setRemoteRemember(event.target.checked),
+            }),
+            h('span', {}, '记住密码（Windows 加密保存，无需另设密码）'),
+          ),
+          remoteHasSaved ? h('button', {
+            type: 'button', className: 'sl-path-copy',
+            title: '删除本机保存的该主机密码',
+            onClick: () => { void clearRemotePassword(); },
+          }, '清除已保存密码') : null,
+        ),
+        remoteHasSaved && remotePassword === ''
+          ? h('p', { className: 'sl-about-note' }, '已记住该主机的密码，密码留空即可直接连接。')
+          : null,
+        remoteProtocol === 'SSH' ? h(Fragment, null,
+          h('input', {
+            className: 'sl-project-input',
+            value: remoteKeyPath,
+            spellCheck: false,
+            placeholder: '私钥文件路径（可选，如 C:\\Users\\me\\.ssh\\id_ed25519）',
+            'aria-label': 'SSH 私钥路径',
+            onChange: (event) => setRemoteKeyPath(event.target.value),
+          }),
+          h('input', {
+            className: 'sl-project-input',
+            type: 'password',
+            value: remotePassphrase,
+            placeholder: '私钥口令（可选）',
+            'aria-label': '私钥口令',
+            onChange: (event) => setRemotePassphrase(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') { event.preventDefault(); void remoteNextStep(); }
+            },
+          }),
+        ) : null,
+        h('input', {
+          className: 'sl-project-input',
+          value: remotePaste,
+          spellCheck: false,
+          placeholder: '也可以粘贴 ssh://user@host:22/路径，自动填入上方',
+          'aria-label': '粘贴完整远程地址',
+          onChange: (event) => {
+            const value = event.target.value;
+            setRemotePaste(value);
+            const parsed = parseSshUri(value);
+            if (parsed) {
+              setRemoteHost(parsed.host);
+              setRemotePort(parsed.port);
+              setRemoteUser(parsed.user);
+            }
+          },
+        }),
+        h('p', { className: 'sl-about-note' }, '凭据仅用于本次连接，不会写入项目、索引或设置文件。'),
+        remoteError ? h('p', { className: 'sl-results-state sl-error' }, remoteError) : null,
+        h('div', { className: 'sl-about-actions' },
+          h('button', { type: 'button', className: 'sl-btn', onClick: () => closeRemoteDialog(true) }, '取消'),
+          h('button', {
+            type: 'button', className: 'sl-btn primary',
+            disabled: remoteBusy || remoteHost.trim() === '',
+            onClick: () => { void remoteNextStep(); },
+          }, remoteBusy ? '连接中…' : '下一步：连接并选目录'),
+        ),
+      ) : h(Fragment, null,
+        h('p', { className: 'sl-about-lead' },
+          `已连接 ${remoteConnBody().user}@${remoteConnBody().host}:${remoteConnBody().port}（${remoteProtocol}${remoteUsingSaved ? '，已自动使用保存的密码' : ''}）。单击目录进入，选好后点「打开此目录」。`
+        ),
+        h('div', { className: 'sl-dir-top' },
+          h('button', {
+            type: 'button', className: 'sl-btn',
+            disabled: remoteBrowseParent === '' || remoteBusy,
+            onClick: () => { void remoteBrowse(remoteBrowseParent); },
+          }, '上一级'),
+          h('button', {
+            type: 'button', className: 'sl-btn',
+            disabled: remoteBusy,
+            onClick: () => { void remoteBrowse('/'); },
+          }, '主目录'),
+          h('button', {
+            type: 'button', className: 'sl-btn',
+            disabled: remoteBusy,
+            onClick: () => { void remoteBrowse(remoteBrowsePath); },
+          }, '刷新'),
+        ),
+        h('div', { className: 'sl-dir-path', title: remoteBrowsePath }, remoteBrowsePath || '/'),
+        remoteBusy ? h('div', { className: 'sl-results-state' }, '正在读取…') : null,
+        remoteError ? h('div', { className: 'sl-results-state sl-error' }, remoteError) : null,
+        h('div', { className: 'sl-dir-list' },
+          remoteBrowseDirs.map((name) => h('button', {
+            key: name,
+            type: 'button',
+            className: 'sl-dir-row',
+            disabled: remoteBusy,
+            onClick: () => {
+              const base = remoteBrowsePath.replace(/\/+$/u, '');
+              void remoteBrowse(`${base}/${name}`);
+            },
+          }, h(Icon, { name: 'folder', size: 14 }), h('span', {}, name))),
+          !remoteBusy && remoteBrowseDirs.length === 0
+            ? h('div', { className: 'sl-dir-empty' }, '这个目录下没有子目录，可以直接打开当前目录')
+            : null,
+        ),
+        h('div', { className: 'sl-about-actions' },
+          h('button', {
+            type: 'button', className: 'sl-btn',
+            disabled: remoteBusy,
+            onClick: () => {
+              if (remoteSession) {
+                void api('/project/remote-browse/close', {
+                  method: 'POST', body: JSON.stringify({ session: remoteSession }),
+                }, sessionRef.current).catch(() => {});
+              }
+              setRemoteSession('');
+              setRemoteStep(1);
+              setRemoteError(null);
+            },
+          }, '返回上一步'),
+          h('button', {
+            type: 'button', className: 'sl-btn primary',
+            disabled: remoteBusy,
+            onClick: () => { void remoteConfirmOpen(); },
+          }, remoteBusy ? '打开中…' : '打开此目录'),
+        ),
+      ),
+      )) : null;
+
       const colorPanel = colorPanelOpen ? h('div', {
         className: 'sl-overlay',
         role: 'presentation',
@@ -7118,9 +7554,9 @@ h('button', {
           h('button', {
             type: 'button', className: 'sl-btn',
             disabled: enhanceBusy,
-            title: '写到 <项目>/.kernelscope/report.txt，供 AI / Agent 直接读取',
+            title: '写到 <项目>/.sourcelook/report.txt，供 AI / Agent 直接读取',
             onClick: () => { void exportEnhanceReport(); },
-          }, '导出到 .kernelscope/'),
+          }, '导出到 .sourcelook/'),
         ),
         enhanceReport?.error ? h('p', { className: 'sl-results-state sl-error' }, enhanceReport.error) : null,
         enhanceReport?.text
@@ -7172,7 +7608,7 @@ h('button', {
           h('button', {
             type: 'button', className: 'sl-btn primary',
             disabled: enhanceBusy || enhanceConfig.trim() === '',
-            title: '写入 <项目>/.kernelscope/enhance.json 并重建索引',
+            title: '写入 <项目>/.sourcelook/enhance.json 并重建索引',
             onClick: () => { void applyEnhancePack(); },
           }, '应用并重建索引'),
         ),
@@ -7223,7 +7659,7 @@ h('button', {
         type: 'button', className: 'sl-proj-act',
         onClick: () => {
           setProjectMenuOpen(false);
-          flashHint('远程目录暂未移植（当前只支持本地项目）', 'error');
+          openRemoteDialog();
         },
       }, '远程目录…', h('span', { className: 'sl-proj-accel' }, 'Ctrl+Shift+O')),
       /* 索引入口之二：项目图标的菜单里也能建/刷新索引，文字带状态色。 */
@@ -7253,18 +7689,20 @@ h('button', {
         tabIndex: 0,
         onClick: () => {
           setProjectMenuOpen(false);
-          void openProjectPath(item);
+          openRecentProject(item);
         },
         onKeyDown: (event) => {
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             setProjectMenuOpen(false);
-            void openProjectPath(item);
+            openRecentProject(item);
           }
         },
       },
       h('div', { className: 'sl-proj-body' },
-        h('div', { className: 'sl-proj-name' }, item.split(/[\\/]+/u).filter(Boolean).pop() || item),
+        h('div', { className: 'sl-proj-name' }, /^ssh:\/\//i.test(item)
+          ? (item.split('/').filter(Boolean).pop() || item)
+          : (item.split(/[\\/]+/u).filter(Boolean).pop() || item)),
         h('div', { className: 'sl-proj-path' }, item),
       ),
       h('button', {
@@ -7375,6 +7813,35 @@ h('button', {
             title: indexPath,
           }, indexPath || '尚未生成索引文件'),
         ),
+        h('div', { className: 'sl-path-item' },
+          h('div', { className: 'sl-path-item-head' },
+            h('span', { className: 'sl-path-label' }, '本地缓存'),
+            h('button', {
+              type: 'button', className: 'sl-path-copy', title: '复制本地缓存目录路径',
+              disabled: !cacheInfo?.dir,
+              onClick: () => copyPathLine(cacheInfo?.dir || '', '本地缓存目录'),
+            }, '复制'),
+            h('button', {
+              type: 'button',
+              className: 'sl-path-act sl-path-del',
+              disabled: !(cacheInfo && cacheInfo.files > 0) || indexBusy === true,
+              title: '清空全部本机缓存副本（不影响项目源码和索引）',
+              onClick: () => {
+                setPathOpen(false);
+                setClearCacheError('');
+                setClearCacheOpen(true);
+              },
+            }, '清空缓存'),
+          ),
+          h('div', {
+            className: 'sl-path-value',
+            title: cacheInfo?.dir || '',
+          }, cacheInfo?.dir || '—'),
+          h('div', { className: 'sl-path-sub' },
+            cacheInfo && cacheInfo.files > 0
+              ? `${cacheInfo.files} 个文件 · ${formatSize(cacheInfo.bytes)} · 远程索引的本机副本，可随时清空`
+              : '暂无本地缓存文件'),
+        ),
       )) : null;
 
       const deleteIndexDialog = deleteIndexOpen ? h('div', {
@@ -7416,6 +7883,44 @@ h('button', {
         ),
       )) : null;
 
+      const clearCacheDialog = clearCacheOpen ? h('div', {
+        className: 'sl-overlay',
+        role: 'presentation',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) setClearCacheOpen(false);
+        },
+      },
+      h('div', { className: 'sl-about sl-confirm', role: 'dialog', 'aria-modal': 'true', 'aria-label': '清空本地缓存' },
+        h('div', { className: 'sl-about-head' },
+          h('div', { className: 'sl-about-brand', style: { fontSize: '16px' } }, '清空本地缓存'),
+          h('button', {
+            type: 'button', className: 'sl-icon-btn', title: '关闭',
+            onClick: () => setClearCacheOpen(false),
+          }, h(Icon, { name: 'close', size: 14 })),
+        ),
+        h('p', { className: 'sl-about-lead' }, '确定清空全部本机缓存文件吗？只删除本机临时副本，不会删除项目源码或远程/本地的索引文件。'),
+        h('div', { className: 'sl-confirm-paths' },
+          h('div', { className: 'sl-confirm-row' },
+            h('span', { className: 'sl-path-label' }, '缓存目录'),
+            h('div', { className: 'sl-confirm-value' }, cacheInfo?.dir || '—'),
+          ),
+        ),
+        h('p', { className: 'sl-about-note' }, '清空后不影响已有索引；下次访问时会自动重新下载需要的副本。'),
+        clearCacheError !== ''
+          ? h('div', { className: 'sl-confirm-error', role: 'alert' }, clearCacheError)
+          : null,
+        h('div', { className: 'sl-about-actions', style: { gap: '8px' } },
+          h('button', {
+            type: 'button', className: 'sl-btn',
+            onClick: () => { setClearCacheError(''); setClearCacheOpen(false); },
+          }, '取消'),
+          h('button', {
+            type: 'button', className: 'sl-btn sl-btn-danger',
+            disabled: clearCacheBusy,
+            onClick: () => { void clearCacheNow(); },
+          }, clearCacheBusy ? '清空中…' : '清空所有缓存'),
+        ),
+      )) : null;
 
       /* D 模式保留整层挂载（只用 CSS 隐藏），这样编辑器不会被卸载重建。 */
       return h(Fragment, null,
@@ -7434,11 +7939,13 @@ h('button', {
           scopeDialog,
           about,
           projectPanel,
+          remoteAuthPanel,
           projectMenu,
           colorPanel,
           enhancePanel,
           pathPopover,
           deleteIndexDialog,
+          clearCacheDialog,
           gotoLine !== null ? h('div', {
             className: 'sl-overlay',
             role: 'presentation',
